@@ -138,6 +138,7 @@ def create_dns_query(domain):
 
 
 def main():
+    random.seed(42)  # Reproducible output
     writer = PCAPWriter('test_dpi.pcap')
     
     # Source: User's machine
@@ -210,7 +211,16 @@ def main():
         tcp = create_tcp_header(src_port, dst_port, seq_base + 1, seq_base + 1001, 0x18)  # PSH-ACK
         ip = create_ip_header(user_ip, dst_ip, 6, len(tcp) + len(tls_data))
         writer.write_packet(eth + ip + tcp + tls_data)
-        
+
+        # Server -> client data, so blocking is exercised in both directions
+        server_data = bytes([0x16, 0x03, 0x03, 0x00, 0x20]) + bytes(32)
+        eth = create_ethernet_header(gateway_mac, user_mac)
+        for i in range(2):
+            tcp = create_tcp_header(dst_port, src_port, seq_base + 1001 + i * len(server_data),
+                                    seq_base + 1 + len(tls_data), 0x18)  # PSH-ACK
+            ip = create_ip_header(dst_ip, user_ip, 6, len(tcp) + len(server_data))
+            writer.write_packet(eth + ip + tcp + server_data)
+
         seq_base += 10000
     
     # Generate HTTP packets

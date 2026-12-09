@@ -59,15 +59,15 @@ struct ParsedPacket {
     uint32_t timestamp_usec;
     
     // Ethernet layer
-    std::string src_mac;
-    std::string dest_mac;
+    std::array<uint8_t, 6> src_mac{};
+    std::array<uint8_t, 6> dest_mac{};
     uint16_t ether_type;
-    
-    // IP layer (if present)
+
+    // IP layer (if present). Addresses in network byte order.
     bool has_ip = false;
     uint8_t ip_version;
-    std::string src_ip;
-    std::string dest_ip;
+    uint32_t src_ip = 0;
+    uint32_t dest_ip = 0;
     uint8_t protocol;          // TCP=6, UDP=17, ICMP=1
     uint8_t ttl;
     
@@ -83,6 +83,7 @@ struct ParsedPacket {
     uint32_t ack_number;
     
     // Payload
+    size_t payload_offset = 0;  // Offset from start of frame
     size_t payload_length;
     const uint8_t* payload_data = nullptr;  // Points into original packet
 };

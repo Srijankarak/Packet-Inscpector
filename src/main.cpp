@@ -228,10 +228,11 @@ private:
             processed_++;
             Packet& pkt = *pkt_opt;
             
-            // Get or create flow
-            FlowEntry& flow = flows_[pkt.tuple];
+            // Keyed by canonical tuple: both directions share one entry,
+            // so a block decision covers the whole flow.
+            FlowEntry& flow = flows_[pkt.tuple.canonical()];
             if (flow.packets == 0) {
-                flow.tuple = pkt.tuple;
+                flow.tuple = pkt.tuple;  // Direction of first packet seen
             }
             flow.packets++;
             flow.bytes += pkt.data.size();
@@ -338,9 +339,10 @@ private:
             auto pkt_opt = input_queue_.pop(100);
             if (!pkt_opt) continue;
             
-            // Hash to select FP
+            // Low bits already chose the LB; use high bits for the FP so the
+            // two choices are independent.
             FiveTupleHash hasher;
-            size_t fp_idx = hasher(pkt_opt->tuple) % num_fps_;
+            size_t fp_idx = (static_cast<uint64_t>(hasher(pkt_opt->tuple)) >> 32) % num_fps_;
             
             fps_[fp_idx]->queue().push(std::move(*pkt_opt));
             dispatched_++;
@@ -446,42 +448,13 @@ public:
             pkt.tcp_flags = parsed.tcp_flags;
             pkt.data = std::move(raw.data);
             
-            // Parse 5-tuple
-            auto parseIP = [](const std::string& ip) -> uint32_t {
-                uint32_t result = 0;
-                int octet = 0, shift = 0;
-                for (char c : ip) {
-                    if (c == '.') { result |= (octet << shift); shift += 8; octet = 0; }
-                    else if (c >= '0' && c <= '9') octet = octet * 10 + (c - '0');
-                }
-                return result | (octet << shift);
-            };
-            
-            pkt.tuple.src_ip = parseIP(parsed.src_ip);
-            pkt.tuple.dst_ip = parseIP(parsed.dest_ip);
+            pkt.tuple.src_ip = parsed.src_ip;
+            pkt.tuple.dst_ip = parsed.dest_ip;
             pkt.tuple.src_port = parsed.src_port;
             pkt.tuple.dst_port = parsed.dest_port;
             pkt.tuple.protocol = parsed.protocol;
-            
-            // Calculate payload offset
-            pkt.payload_offset = 14;  // Ethernet
-            if (pkt.data.size() > 14) {
-                uint8_t ip_ihl = pkt.data[14] & 0x0F;
-                pkt.payload_offset += ip_ihl * 4;
-                
-                if (parsed.has_tcp && pkt.payload_offset + 12 < pkt.data.size()) {
-                    uint8_t tcp_off = (pkt.data[pkt.payload_offset + 12] >> 4) & 0x0F;
-                    pkt.payload_offset += tcp_off * 4;
-                } else if (parsed.has_udp) {
-                    pkt.payload_offset += 8;
-                }
-                
-                if (pkt.payload_offset < pkt.data.size()) {
-                    pkt.payload_length = pkt.data.size() - pkt.payload_offset;
-                } else {
-                    pkt.payload_length = 0;
-                }
-            }
+            pkt.payload_offset = parsed.payload_offset;
+            pkt.payload_length = parsed.payload_length;
             
             // Update stats
             stats_.total_packets++;

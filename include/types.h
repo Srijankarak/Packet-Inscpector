@@ -14,13 +14,14 @@ namespace DPI {
 // ============================================================================
 // Five-Tuple: Uniquely identifies a connection/flow
 // ============================================================================
+// IPs are in network byte order, copied directly from the IP header.
 struct FiveTuple {
     uint32_t src_ip;
     uint32_t dst_ip;
     uint16_t src_port;
     uint16_t dst_port;
     uint8_t  protocol;  // TCP=6, UDP=17
-    
+
     bool operator==(const FiveTuple& other) const {
         return src_ip == other.src_ip &&
                dst_ip == other.dst_ip &&
@@ -28,26 +29,41 @@ struct FiveTuple {
                dst_port == other.dst_port &&
                protocol == other.protocol;
     }
-    
-    // Create reverse tuple (for matching bidirectional flows)
+
+    // Same connection, opposite direction.
     FiveTuple reverse() const {
         return {dst_ip, src_ip, dst_port, src_port, protocol};
     }
-    
+
+    // Direction-independent key: lower (ip, port) endpoint first.
+    // canonical(t) == canonical(t.reverse()).
+    FiveTuple canonical() const {
+        if (src_ip < dst_ip || (src_ip == dst_ip && src_port <= dst_port)) {
+            return *this;
+        }
+        return reverse();
+    }
+
     std::string toString() const;
 };
 
-// Hash function for FiveTuple (used for load balancing)
+// Symmetric: hash(t) == hash(t.reverse()). Both directions of a flow
+// must land on the same FP thread.
 struct FiveTupleHash {
     size_t operator()(const FiveTuple& tuple) const {
-        // Simple but effective hash combining all fields
-        size_t h = 0;
-        h ^= std::hash<uint32_t>{}(tuple.src_ip) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        h ^= std::hash<uint32_t>{}(tuple.dst_ip) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        h ^= std::hash<uint16_t>{}(tuple.src_port) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        h ^= std::hash<uint16_t>{}(tuple.dst_port) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        h ^= std::hash<uint8_t>{}(tuple.protocol) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        return h;
+        const FiveTuple c = tuple.canonical();
+        const uint64_t ips   = (static_cast<uint64_t>(c.src_ip) << 32) | c.dst_ip;
+        const uint64_t ports = (static_cast<uint64_t>(c.src_port) << 24) |
+                               (static_cast<uint64_t>(c.dst_port) << 8) | c.protocol;
+        return static_cast<size_t>(mix64(ips ^ mix64(ports)));
+    }
+
+    // splitmix64 finalizer. Both low and high bits are used for sharding.
+    static uint64_t mix64(uint64_t x) {
+        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        return x;
     }
 };
 

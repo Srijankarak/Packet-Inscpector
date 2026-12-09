@@ -48,6 +48,7 @@ bool PacketParser::parse(const RawPacket& raw, ParsedPacket& parsed) {
     }
     
     // Set payload information
+    parsed.payload_offset = offset;
     if (offset < len) {
         parsed.payload_length = len - offset;
         parsed.payload_data = data + offset;
@@ -69,10 +70,10 @@ bool PacketParser::parseEthernet(const uint8_t* data, size_t len,
     }
     
     // Parse destination MAC (bytes 0-5)
-    parsed.dest_mac = macToString(data);
+    std::memcpy(parsed.dest_mac.data(), data, 6);
     
     // Parse source MAC (bytes 6-11)
-    parsed.src_mac = macToString(data + 6);
+    std::memcpy(parsed.src_mac.data(), data + 6, 6);
     
     // Parse EtherType (bytes 12-13, big-endian)
     parsed.ether_type = ntohs(*reinterpret_cast<const uint16_t*>(data + 12));
@@ -110,15 +111,9 @@ bool PacketParser::parseIPv4(const uint8_t* data, size_t len,
     parsed.ttl = ip_data[8];
     parsed.protocol = ip_data[9];
     
-    // Source IP (bytes 12-15)
-    uint32_t src_ip;
-    std::memcpy(&src_ip, ip_data + 12, 4);
-    parsed.src_ip = ipToString(src_ip);
-    
-    // Destination IP (bytes 16-19)
-    uint32_t dest_ip;
-    std::memcpy(&dest_ip, ip_data + 16, 4);
-    parsed.dest_ip = ipToString(dest_ip);
+    // Source IP (bytes 12-15), destination IP (bytes 16-19)
+    std::memcpy(&parsed.src_ip, ip_data + 12, 4);
+    std::memcpy(&parsed.dest_ip, ip_data + 16, 4);
     
     parsed.has_ip = true;
     offset += ip_header_len;
