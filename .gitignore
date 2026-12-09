@@ -1,0 +1,29 @@
+# Build output
+build/
+build-*/
+cmake-build-*/
+out/
+
+# Binaries
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+dpi_engine
+
+# Generated captures (test_dpi.pcap is the committed sample input)
+*.pcap
+!test_dpi.pcap
+
+# Private working notes (plan, interview prep) - not part of the repo
+readme/
+
+# Editor / OS
+.vscode/
+.idea/
+.vs/
+*.swp
+.DS_Store
+compile_commands.json
+__pycache__/
