@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <queue>
 #include <vector>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
@@ -28,25 +29,27 @@ using namespace DPI;
 // =============================================================================
 // Thread-Safe Queue
 // =============================================================================
+// Bounded MPMC queue. close() signals end of input: consumers drain the
+// remaining items, then pop() returns nullopt.
 template<typename T>
 class TSQueue {
 public:
-    TSQueue(size_t max_size = 10000) : max_size_(max_size), shutdown_(false) {}
+    explicit TSQueue(size_t max_size = 10000) : max_size_(max_size) {}
     
-    void push(T item) {
+    // Blocks while full. Returns false if the queue is closed.
+    bool push(T item) {
         std::unique_lock<std::mutex> lock(mutex_);
-        not_full_.wait(lock, [this] { return queue_.size() < max_size_ || shutdown_; });
-        if (shutdown_) return;
+        not_full_.wait(lock, [this] { return queue_.size() < max_size_ || closed_; });
+        if (closed_) return false;
         queue_.push(std::move(item));
         not_empty_.notify_one();
+        return true;
     }
     
-    std::optional<T> pop(int timeout_ms = 100) {
+    // Blocks until an item is available. nullopt only when closed and empty.
+    std::optional<T> pop() {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!not_empty_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                                  [this] { return !queue_.empty() || shutdown_; })) {
-            return std::nullopt;
-        }
+        not_empty_.wait(lock, [this] { return !queue_.empty() || closed_; });
         if (queue_.empty()) return std::nullopt;
         T item = std::move(queue_.front());
         queue_.pop();
@@ -54,27 +57,20 @@ public:
         return item;
     }
     
-    void shutdown() {
+    void close() {
         std::lock_guard<std::mutex> lock(mutex_);
-        shutdown_ = true;
+        closed_ = true;
         not_empty_.notify_all();
         not_full_.notify_all();
     }
-    
-    size_t size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return queue_.size();
-    }
-    
-    bool is_shutdown() const { return shutdown_; }
 
 private:
     std::queue<T> queue_;
-    mutable std::mutex mutex_;
+    std::mutex mutex_;
     std::condition_variable not_empty_;
     std::condition_variable not_full_;
     size_t max_size_;
-    std::atomic<bool> shutdown_;
+    bool closed_ = false;
 };
 
 // =============================================================================
@@ -89,6 +85,7 @@ struct Packet {
     uint8_t tcp_flags;
     size_t payload_offset;
     size_t payload_length;
+    bool dropped = false;  // Set by FP; dropped packets still reach the writer for ordering
 };
 
 // =============================================================================
@@ -193,14 +190,11 @@ public:
     FastPath(int id, Rules* rules, Stats* stats, TSQueue<Packet>* output_queue)
         : id_(id), rules_(rules), stats_(stats), output_queue_(output_queue) {}
     
-    void start() {
-        running_ = true;
-        thread_ = std::thread(&FastPath::run, this);
-    }
+    void start() { thread_ = std::thread(&FastPath::run, this); }
     
-    void stop() {
-        running_ = false;
-        input_queue_.shutdown();
+    // Call after all producers have finished. Returns once the queue is drained.
+    void finish() {
+        input_queue_.close();
         if (thread_.joinable()) thread_.join();
     }
     
@@ -216,15 +210,11 @@ private:
     TSQueue<Packet> input_queue_;
     std::unordered_map<FiveTuple, FlowEntry, FiveTupleHash> flows_;
     
-    std::atomic<bool> running_{false};
     std::thread thread_;
     std::atomic<uint64_t> processed_{0};
     
     void run() {
-        while (running_) {
-            auto pkt_opt = input_queue_.pop(100);
-            if (!pkt_opt) continue;
-            
+        while (auto pkt_opt = input_queue_.pop()) {
             processed_++;
             Packet& pkt = *pkt_opt;
             
@@ -250,13 +240,14 @@ private:
             // Record stats
             stats_->recordApp(flow.app_type, flow.sni);
             
-            // Forward or drop
             if (flow.blocked) {
                 stats_->dropped++;
+                pkt.dropped = true;
+                pkt.data = {};  // Writer only needs the id
             } else {
                 stats_->forwarded++;
-                output_queue_->push(std::move(pkt));
             }
+            output_queue_->push(std::move(pkt));
         }
     }
     
@@ -309,14 +300,11 @@ public:
     LoadBalancer(int id, std::vector<FastPath*> fps)
         : id_(id), fps_(std::move(fps)), num_fps_(fps_.size()) {}
     
-    void start() {
-        running_ = true;
-        thread_ = std::thread(&LoadBalancer::run, this);
-    }
+    void start() { thread_ = std::thread(&LoadBalancer::run, this); }
     
-    void stop() {
-        running_ = false;
-        input_queue_.shutdown();
+    // Call after the reader has finished. Returns once the queue is drained.
+    void finish() {
+        input_queue_.close();
         if (thread_.joinable()) thread_.join();
     }
     
@@ -330,15 +318,11 @@ private:
     size_t num_fps_;
     TSQueue<Packet> input_queue_;
     
-    std::atomic<bool> running_{false};
     std::thread thread_;
     std::atomic<uint64_t> dispatched_{0};
     
     void run() {
-        while (running_) {
-            auto pkt_opt = input_queue_.pop(100);
-            if (!pkt_opt) continue;
-            
+        while (auto pkt_opt = input_queue_.pop()) {
             // Low bits already chose the LB; use high bits for the FP so the
             // two choices are independent.
             FiveTupleHash hasher;
@@ -412,21 +396,32 @@ public:
         for (auto& fp : fps_) fp->start();
         for (auto& lb : lbs_) lb->start();
         
-        // Start output writer thread
-        std::atomic<bool> output_running{true};
+        // Writer: FPs finish packets out of order, so buffer by id and emit
+        // strictly in input order. Every id arrives (dropped ones included),
+        // so the buffer never stalls. Its size is bounded by in-flight packets.
         std::thread output_thread([&]() {
-            while (output_running || output_queue_.size() > 0) {
-                auto pkt_opt = output_queue_.pop(50);
-                if (!pkt_opt) continue;
-                
-                PcapPacketHeader phdr;
-                phdr.ts_sec = pkt_opt->ts_sec;
-                phdr.ts_usec = pkt_opt->ts_usec;
-                phdr.incl_len = pkt_opt->data.size();
-                phdr.orig_len = pkt_opt->data.size();
-                
-                output.write(reinterpret_cast<const char*>(&phdr), sizeof(phdr));
-                output.write(reinterpret_cast<const char*>(pkt_opt->data.data()), pkt_opt->data.size());
+            std::map<uint32_t, Packet> pending;
+            uint32_t next_id = 0;
+            while (auto pkt_opt = output_queue_.pop()) {
+                pending.emplace(pkt_opt->id, std::move(*pkt_opt));
+                for (auto it = pending.begin();
+                     it != pending.end() && it->first == next_id;
+                     it = pending.erase(it), ++next_id) {
+                    const Packet& pkt = it->second;
+                    if (pkt.dropped) continue;
+                    
+                    PcapPacketHeader phdr;
+                    phdr.ts_sec = pkt.ts_sec;
+                    phdr.ts_usec = pkt.ts_usec;
+                    phdr.incl_len = static_cast<uint32_t>(pkt.data.size());
+                    phdr.orig_len = static_cast<uint32_t>(pkt.data.size());
+                    output.write(reinterpret_cast<const char*>(&phdr), sizeof(phdr));
+                    output.write(reinterpret_cast<const char*>(pkt.data.data()), pkt.data.size());
+                }
+            }
+            if (!pending.empty()) {
+                std::cerr << "[Writer] " << pending.size() << " packets never released (missing id "
+                          << next_id << ")\n";
             }
         });
         
@@ -471,15 +466,11 @@ public:
         std::cout << "[Reader] Done reading " << pkt_id << " packets\n";
         reader.close();
         
-        // Wait for queues to drain
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        
-        // Stop all threads
-        for (auto& lb : lbs_) lb->stop();
-        for (auto& fp : fps_) fp->stop();
-        
-        output_running = false;
-        output_queue_.shutdown();
+        // Shut down in pipeline order. Each stage is closed only after every
+        // producer feeding it has exited, so nothing is left in any queue.
+        for (auto& lb : lbs_) lb->finish();
+        for (auto& fp : fps_) fp->finish();
+        output_queue_.close();
         output_thread.join();
         
         output.close();
