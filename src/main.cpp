@@ -1,6 +1,8 @@
 // Multi-threaded DPI Engine - Fixed Version
 // Architecture: Reader -> LB threads -> FP threads -> Output
 
+#include <array>
+#include <cctype>
 #include <iostream>
 #include <fstream>
 #include <thread>
@@ -77,15 +79,16 @@ private:
 // Packet Job - Contains all packet data (self-contained, no pointers)
 // =============================================================================
 struct Packet {
-    uint32_t id;
-    uint32_t ts_sec;
-    uint32_t ts_usec;
-    FiveTuple tuple;
+    uint32_t id = 0;
+    uint32_t ts_sec = 0;
+    uint32_t ts_usec = 0;
+    FiveTuple tuple{};
     std::vector<uint8_t> data;
-    uint8_t tcp_flags;
-    size_t payload_offset;
-    size_t payload_length;
+    uint8_t tcp_flags = 0;
+    size_t payload_offset = 0;
+    size_t payload_length = 0;
     bool dropped = false;  // Set by FP; dropped packets still reach the writer for ordering
+    bool tick = false;     // Clock-only message: advances capture time for idle expiry
 };
 
 // =============================================================================
@@ -97,88 +100,128 @@ struct FlowEntry {
     std::string sni;
     uint64_t packets = 0;
     uint64_t bytes = 0;
+    uint32_t last_seen = 0;  // pcap ts_sec of the latest packet
     bool blocked = false;
     bool classified = false;
+    bool fin_a = false;      // FIN seen from flow.tuple's source
+    bool fin_b = false;      // FIN seen from the other side
 };
 
 // =============================================================================
 // Blocking Rules
+// Configured before processing starts and read-only afterwards, so lookups
+// from FP threads need no lock.
 // =============================================================================
 class Rules {
 public:
-    void blockIP(const std::string& ip) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        blocked_ips_.insert(parseIP(ip));
+    bool blockIP(const std::string& ip) {
+        auto addr = parseIP(ip);
+        if (!addr) {
+            std::cerr << "[Rules] Invalid IP: " << ip << "\n";
+            return false;
+        }
+        blocked_ips_.insert(*addr);
         std::cout << "[Rules] Blocked IP: " << ip << "\n";
+        return true;
     }
     
-    void blockApp(const std::string& app) {
-        std::lock_guard<std::mutex> lock(mutex_);
+    bool blockApp(const std::string& app) {
         for (int i = 0; i < static_cast<int>(AppType::APP_COUNT); i++) {
             if (appTypeToString(static_cast<AppType>(i)) == app) {
                 blocked_apps_.insert(static_cast<AppType>(i));
                 std::cout << "[Rules] Blocked app: " << app << "\n";
-                return;
+                return true;
             }
         }
         std::cerr << "[Rules] Unknown app: " << app << "\n";
+        return false;
     }
     
-    void blockDomain(const std::string& domain) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        blocked_domains_.push_back(domain);
-        std::cout << "[Rules] Blocked domain: " << domain << "\n";
+    // Blocks the domain and all of its subdomains.
+    bool blockDomain(const std::string& domain) {
+        std::string d = normalizeHost(domain);
+        if (d.empty()) return false;
+        blocked_domains_.push_back(d);
+        std::cout << "[Rules] Blocked domain: " << d << "\n";
+        return true;
     }
     
-    bool isBlocked(uint32_t src_ip, AppType app, const std::string& sni) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (blocked_ips_.count(src_ip)) return true;
+    // host must be normalized.
+    bool isBlocked(const FiveTuple& t, AppType app, const std::string& host) const {
+        if (blocked_ips_.count(t.src_ip) || blocked_ips_.count(t.dst_ip)) return true;
         if (blocked_apps_.count(app)) return true;
-        for (const auto& dom : blocked_domains_) {
-            if (sni.find(dom) != std::string::npos) return true;
+        if (!host.empty()) {
+            for (const auto& d : blocked_domains_) {
+                if (domainMatches(host, d)) return true;
+            }
         }
         return false;
     }
 
 private:
-    static uint32_t parseIP(const std::string& ip) {
+    // Dotted quad to the wire-order uint32_t used in FiveTuple.
+    static std::optional<uint32_t> parseIP(const std::string& ip) {
         uint32_t result = 0;
-        int octet = 0, shift = 0;
-        for (char c : ip) {
-            if (c == '.') { result |= (octet << shift); shift += 8; octet = 0; }
-            else if (c >= '0' && c <= '9') octet = octet * 10 + (c - '0');
+        int octets = 0;
+        size_t i = 0;
+        while (octets < 4) {
+            size_t start = i;
+            uint32_t v = 0;
+            while (i < ip.size() && std::isdigit(static_cast<unsigned char>(ip[i])) && i - start < 3) {
+                v = v * 10 + (ip[i++] - '0');
+            }
+            if (i == start || v > 255) return std::nullopt;
+            result |= v << (8 * octets++);
+            if (octets < 4) {
+                if (i >= ip.size() || ip[i] != '.') return std::nullopt;
+                ++i;
+            }
         }
-        return result | (octet << shift);
+        if (i != ip.size()) return std::nullopt;
+        return result;
     }
     
-    mutable std::mutex mutex_;
     std::unordered_set<uint32_t> blocked_ips_;
     std::unordered_set<AppType> blocked_apps_;
     std::vector<std::string> blocked_domains_;
 };
 
+// Counters written only by the reader thread.
+struct ReaderStats {
+    uint64_t total_packets = 0;
+    uint64_t total_bytes = 0;
+    uint64_t tcp_packets = 0;
+    uint64_t udp_packets = 0;
+};
+
 // =============================================================================
-// Statistics (thread-safe)
+// Per-thread statistics. Each FP owns one; merged after the FPs are joined.
 // =============================================================================
-struct Stats {
-    std::atomic<uint64_t> total_packets{0};
-    std::atomic<uint64_t> total_bytes{0};
-    std::atomic<uint64_t> forwarded{0};
-    std::atomic<uint64_t> dropped{0};
-    std::atomic<uint64_t> tcp_packets{0};
-    std::atomic<uint64_t> udp_packets{0};
+struct FlowStats {
+    uint64_t forwarded = 0;
+    uint64_t dropped = 0;
+    uint64_t flows_created = 0;
+    uint64_t flows_closed = 0;    // FIN from both sides, or RST
+    uint64_t flows_timed_out = 0;
+    uint64_t flows_at_end = 0;    // Still active when input ended
+    uint64_t peak_flows = 0;
+    std::array<uint64_t, static_cast<size_t>(AppType::APP_COUNT)> app_packets{};
+    std::array<uint64_t, static_cast<size_t>(AppType::APP_COUNT)> app_flows{};
+    std::unordered_map<std::string, AppType> hosts;
     
-    // Per-app stats (protected by mutex)
-    std::mutex app_mutex;
-    std::unordered_map<AppType, uint64_t> app_counts;
-    std::unordered_map<std::string, AppType> detected_snis;
-    
-    void recordApp(AppType app, const std::string& sni) {
-        std::lock_guard<std::mutex> lock(app_mutex);
-        app_counts[app]++;
-        if (!sni.empty()) {
-            detected_snis[sni] = app;
+    void merge(const FlowStats& o) {
+        forwarded += o.forwarded;
+        dropped += o.dropped;
+        flows_created += o.flows_created;
+        flows_closed += o.flows_closed;
+        flows_timed_out += o.flows_timed_out;
+        flows_at_end += o.flows_at_end;
+        peak_flows += o.peak_flows;  // Upper bound on the global peak
+        for (size_t i = 0; i < app_packets.size(); i++) {
+            app_packets[i] += o.app_packets[i];
+            app_flows[i] += o.app_flows[i];
         }
+        hosts.insert(o.hosts.begin(), o.hosts.end());
     }
 };
 
@@ -187,8 +230,8 @@ struct Stats {
 // =============================================================================
 class FastPath {
 public:
-    FastPath(int id, Rules* rules, Stats* stats, TSQueue<Packet>* output_queue)
-        : id_(id), rules_(rules), stats_(stats), output_queue_(output_queue) {}
+    FastPath(int id, const Rules* rules, uint32_t idle_timeout_sec, TSQueue<Packet>* output_queue)
+        : id_(id), rules_(rules), idle_timeout_(idle_timeout_sec), output_queue_(output_queue) {}
     
     void start() { thread_ = std::thread(&FastPath::run, this); }
     
@@ -201,94 +244,145 @@ public:
     TSQueue<Packet>& queue() { return input_queue_; }
     
     uint64_t processed() const { return processed_; }
+    
+    // Only valid after finish().
+    const FlowStats& stats() const { return stats_; }
 
 private:
+    using FlowTable = std::unordered_map<FiveTuple, FlowEntry, FiveTupleHash>;
+    
     int id_;
-    Rules* rules_;
-    Stats* stats_;
+    const Rules* rules_;
+    uint32_t idle_timeout_;
     TSQueue<Packet>* output_queue_;
     TSQueue<Packet> input_queue_;
-    std::unordered_map<FiveTuple, FlowEntry, FiveTupleHash> flows_;
+    FlowTable flows_;
+    FlowStats stats_;
+    uint32_t last_sweep_ = 0;
     
     std::thread thread_;
     std::atomic<uint64_t> processed_{0};
     
     void run() {
         while (auto pkt_opt = input_queue_.pop()) {
-            processed_++;
             Packet& pkt = *pkt_opt;
+            sweepIdle(pkt.ts_sec);
+            if (pkt.tick) continue;
+            processed_++;
             
             // Keyed by canonical tuple: both directions share one entry,
             // so a block decision covers the whole flow.
-            FlowEntry& flow = flows_[pkt.tuple.canonical()];
-            if (flow.packets == 0) {
+            auto [it, inserted] = flows_.try_emplace(pkt.tuple.canonical());
+            FlowEntry& flow = it->second;
+            if (inserted) {
                 flow.tuple = pkt.tuple;  // Direction of first packet seen
+                stats_.flows_created++;
+                stats_.peak_flows = std::max<uint64_t>(stats_.peak_flows, flows_.size());
             }
             flow.packets++;
             flow.bytes += pkt.data.size();
+            flow.last_seen = pkt.ts_sec;
             
-            // Try to classify if not done yet
             if (!flow.classified) {
                 classifyFlow(pkt, flow);
             }
-            
-            // Check blocking
             if (!flow.blocked) {
-                flow.blocked = rules_->isBlocked(pkt.tuple.src_ip, flow.app_type, flow.sni);
+                flow.blocked = rules_->isBlocked(pkt.tuple, flow.app_type, flow.sni);
             }
-            
-            // Record stats
-            stats_->recordApp(flow.app_type, flow.sni);
             
             if (flow.blocked) {
-                stats_->dropped++;
+                stats_.dropped++;
                 pkt.dropped = true;
-                pkt.data = {};  // Writer only needs the id
             } else {
-                stats_->forwarded++;
+                stats_.forwarded++;
             }
+            
+            const bool closed = trackTcpClose(pkt, flow);
+            if (pkt.dropped) pkt.data = {};  // Writer only needs the id
             output_queue_->push(std::move(pkt));
+            
+            if (closed) {
+                stats_.flows_closed++;
+                retire(it);
+            }
+        }
+        
+        stats_.flows_at_end = flows_.size();
+        for (auto it = flows_.begin(); it != flows_.end();) it = retire(it);
+    }
+    
+    // True once the connection is fully closed (FIN both ways, or RST).
+    static bool trackTcpClose(const Packet& pkt, FlowEntry& flow) {
+        if (pkt.tuple.protocol != 6) return false;
+        if (pkt.tcp_flags & TCPFlags::RST) return true;
+        if (pkt.tcp_flags & TCPFlags::FIN) {
+            (pkt.tuple == flow.tuple ? flow.fin_a : flow.fin_b) = true;
+        }
+        return flow.fin_a && flow.fin_b;
+    }
+    
+    // Expire flows idle longer than the timeout. Uses capture time, so results
+    // are the same regardless of processing speed. Runs at most once per
+    // capture-second; each sweep is O(active flows).
+    void sweepIdle(uint32_t now) {
+        if (idle_timeout_ == 0 || now == last_sweep_) return;
+        last_sweep_ = now;
+        for (auto it = flows_.begin(); it != flows_.end();) {
+            if (now - it->second.last_seen > idle_timeout_) {
+                stats_.flows_timed_out++;
+                it = retire(it);
+            } else {
+                ++it;
+            }
         }
     }
     
-    void classifyFlow(Packet& pkt, FlowEntry& flow) {
-        // Try SNI extraction for HTTPS
+    // Records final per-flow stats and removes the entry.
+    FlowTable::iterator retire(FlowTable::iterator it) {
+        const FlowEntry& flow = it->second;
+        const auto app = static_cast<size_t>(flow.app_type);
+        stats_.app_packets[app] += flow.packets;
+        stats_.app_flows[app]++;
+        if (!flow.sni.empty()) stats_.hosts.emplace(flow.sni, flow.app_type);
+        return flows_.erase(it);
+    }
+    
+    void classifyFlow(const Packet& pkt, FlowEntry& flow) {
+        const uint8_t* payload = pkt.data.data() + pkt.payload_offset;
+        
         if (pkt.tuple.dst_port == 443 && pkt.payload_length > 5) {
-            const uint8_t* payload = pkt.data.data() + pkt.payload_offset;
-            auto sni = SNIExtractor::extract(payload, pkt.payload_length);
-            if (sni) {
-                flow.sni = *sni;
-                flow.app_type = sniToAppType(*sni);
-                flow.classified = true;
+            if (auto sni = SNIExtractor::extract(payload, pkt.payload_length)) {
+                setHost(flow, *sni, AppType::HTTPS);
                 return;
             }
         }
         
-        // Try HTTP Host extraction
         if (pkt.tuple.dst_port == 80 && pkt.payload_length > 10) {
-            const uint8_t* payload = pkt.data.data() + pkt.payload_offset;
-            auto host = HTTPHostExtractor::extract(payload, pkt.payload_length);
-            if (host) {
-                flow.sni = *host;
-                flow.app_type = sniToAppType(*host);
-                flow.classified = true;
+            if (auto host = HTTPHostExtractor::extract(payload, pkt.payload_length)) {
+                setHost(flow, *host, AppType::HTTP);
                 return;
             }
         }
         
-        // DNS
         if (pkt.tuple.dst_port == 53 || pkt.tuple.src_port == 53) {
             flow.app_type = AppType::DNS;
             flow.classified = true;
             return;
         }
         
-        // Port-based fallback (but don't mark as classified - might get SNI later)
-        if (pkt.tuple.dst_port == 443) {
+        // Port-based guess; stays unclassified so a later packet can refine it.
+        if (pkt.tuple.dst_port == 443 || pkt.tuple.src_port == 443) {
             flow.app_type = AppType::HTTPS;
-        } else if (pkt.tuple.dst_port == 80) {
+        } else if (pkt.tuple.dst_port == 80 || pkt.tuple.src_port == 80) {
             flow.app_type = AppType::HTTP;
         }
+    }
+    
+    static void setHost(FlowEntry& flow, const std::string& host, AppType fallback) {
+        flow.sni = normalizeHost(host);
+        AppType app = sniToAppType(flow.sni);
+        flow.app_type = (app == AppType::UNKNOWN) ? fallback : app;
+        flow.classified = true;
     }
 };
 
@@ -323,6 +417,10 @@ private:
     
     void run() {
         while (auto pkt_opt = input_queue_.pop()) {
+            if (pkt_opt->tick) {
+                for (auto* fp : fps_) fp->queue().push(*pkt_opt);
+                continue;
+            }
             // Low bits already chose the LB; use high bits for the FP so the
             // two choices are independent.
             FiveTupleHash hasher;
@@ -342,6 +440,7 @@ public:
     struct Config {
         int num_lbs = 2;
         int fps_per_lb = 2;
+        uint32_t idle_timeout_sec = 120;  // 0 disables idle expiry
     };
     
     DPIEngine(const Config& cfg) : config_(cfg) {
@@ -358,7 +457,7 @@ public:
         
         // Create FP threads
         for (int i = 0; i < total_fps; i++) {
-            fps_.push_back(std::make_unique<FastPath>(i, &rules_, &stats_, &output_queue_));
+            fps_.push_back(std::make_unique<FastPath>(i, &rules_, cfg.idle_timeout_sec, &output_queue_));
         }
         
         // Create LB threads, each managing a subset of FPs
@@ -372,9 +471,10 @@ public:
         }
     }
     
-    void blockIP(const std::string& ip) { rules_.blockIP(ip); }
-    void blockApp(const std::string& app) { rules_.blockApp(app); }
-    void blockDomain(const std::string& dom) { rules_.blockDomain(dom); }
+    // Rules must be added before process() starts the worker threads.
+    bool blockIP(const std::string& ip) { return rules_.blockIP(ip); }
+    bool blockApp(const std::string& app) { return rules_.blockApp(app); }
+    bool blockDomain(const std::string& dom) { return rules_.blockDomain(dom); }
     
     bool process(const std::string& input_file, const std::string& output_file) {
         // Open input
@@ -430,6 +530,7 @@ public:
         RawPacket raw;
         ParsedPacket parsed;
         uint32_t pkt_id = 0;
+        uint32_t clock = 0;
         
         while (reader.readNextPacket(raw)) {
             if (!PacketParser::parse(raw, parsed)) continue;
@@ -457,6 +558,16 @@ public:
             if (parsed.has_tcp) stats_.tcp_packets++;
             else if (parsed.has_udp) stats_.udp_packets++;
             
+            // Broadcast capture time once per second so FPs with no traffic
+            // still expire idle flows.
+            if (pkt.ts_sec != clock) {
+                clock = pkt.ts_sec;
+                Packet tick;
+                tick.tick = true;
+                tick.ts_sec = clock;
+                for (auto& lb : lbs_) lb->queue().push(tick);
+            }
+            
             // Dispatch to LB (hash-based)
             FiveTupleHash hasher;
             size_t lb_idx = hasher(pkt.tuple) % lbs_.size();
@@ -473,6 +584,8 @@ public:
         output_queue_.close();
         output_thread.join();
         
+        for (const auto& fp : fps_) flow_stats_.merge(fp->stats());
+        
         output.close();
         
         // Print report
@@ -484,65 +597,78 @@ public:
 private:
     Config config_;
     Rules rules_;
-    Stats stats_;
+    ReaderStats stats_;
+    FlowStats flow_stats_;
     TSQueue<Packet> output_queue_;
     std::vector<std::unique_ptr<FastPath>> fps_;
     std::vector<std::unique_ptr<LoadBalancer>> lbs_;
     
     void printReport() {
-        std::cout << "\n";
-        std::cout << "╔══════════════════════════════════════════════════════════════╗\n";
-        std::cout << "║                      PROCESSING REPORT                        ║\n";
-        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
-        std::cout << "║ Total Packets:      " << std::setw(12) << stats_.total_packets.load() << "                           ║\n";
-        std::cout << "║ Total Bytes:        " << std::setw(12) << stats_.total_bytes.load() << "                           ║\n";
-        std::cout << "║ TCP Packets:        " << std::setw(12) << stats_.tcp_packets.load() << "                           ║\n";
-        std::cout << "║ UDP Packets:        " << std::setw(12) << stats_.udp_packets.load() << "                           ║\n";
-        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
-        std::cout << "║ Forwarded:          " << std::setw(12) << stats_.forwarded.load() << "                           ║\n";
-        std::cout << "║ Dropped:            " << std::setw(12) << stats_.dropped.load() << "                           ║\n";
+        const FlowStats& fs = flow_stats_;
+        auto row = [](const char* label, uint64_t v) {
+            std::cout << "║ " << std::left << std::setw(20) << label << std::right << std::setw(12) << v
+                      << "                            ║\n";
+        };
+        const char* sep = "╠══════════════════════════════════════════════════════════════╣\n";
         
-        // Thread stats
-        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
-        std::cout << "║ THREAD STATISTICS                                             ║\n";
+        std::cout << "\n╔══════════════════════════════════════════════════════════════╗\n";
+        std::cout << "║                      PROCESSING REPORT                       ║\n";
+        std::cout << sep;
+        row("Total Packets:", stats_.total_packets);
+        row("Total Bytes:", stats_.total_bytes);
+        row("TCP Packets:", stats_.tcp_packets);
+        row("UDP Packets:", stats_.udp_packets);
+        std::cout << sep;
+        row("Forwarded:", fs.forwarded);
+        row("Dropped:", fs.dropped);
+        std::cout << sep;
+        row("Flows:", fs.flows_created);
+        row("  Closed (FIN/RST):", fs.flows_closed);
+        row("  Idle timeout:", fs.flows_timed_out);
+        row("  Active at end:", fs.flows_at_end);
+        row("Peak flows (sum/FP):", fs.peak_flows);
+        
+        std::cout << sep;
+        std::cout << "║ THREAD STATISTICS                                            ║\n";
         for (size_t i = 0; i < lbs_.size(); i++) {
-            std::cout << "║   LB" << i << " dispatched:   " << std::setw(12) << lbs_[i]->dispatched() << "                           ║\n";
+            std::string label = "  LB" + std::to_string(i) + " dispatched:";
+            row(label.c_str(), lbs_[i]->dispatched());
         }
         for (size_t i = 0; i < fps_.size(); i++) {
-            std::cout << "║   FP" << i << " processed:    " << std::setw(12) << fps_[i]->processed() << "                           ║\n";
+            std::string label = "  FP" + std::to_string(i) + " processed:";
+            row(label.c_str(), fps_[i]->processed());
         }
         
-        // App distribution
-        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
-        std::cout << "║                   APPLICATION BREAKDOWN                       ║\n";
-        std::cout << "╠══════════════════════════════════════════════════════════════╣\n";
+        std::cout << sep;
+        std::cout << "║                   APPLICATION BREAKDOWN                      ║\n";
+        std::cout << "║ App               Flows  Packets      %                      ║\n";
+        std::cout << sep;
         
-        std::lock_guard<std::mutex> lock(stats_.app_mutex);
+        std::vector<size_t> apps;
+        for (size_t i = 0; i < fs.app_flows.size(); i++) {
+            if (fs.app_flows[i]) apps.push_back(i);
+        }
+        std::sort(apps.begin(), apps.end(), [&](size_t a, size_t b) {
+            return fs.app_packets[a] != fs.app_packets[b] ? fs.app_packets[a] > fs.app_packets[b] : a < b;
+        });
         
-        std::vector<std::pair<AppType, uint64_t>> sorted_apps(
-            stats_.app_counts.begin(), stats_.app_counts.end());
-        std::sort(sorted_apps.begin(), sorted_apps.end(),
-                  [](const auto& a, const auto& b) { return a.second > b.second; });
-        
-        uint64_t total = stats_.total_packets.load();
-        for (const auto& [app, count] : sorted_apps) {
-            double pct = total > 0 ? (100.0 * count / total) : 0;
-            int bar = static_cast<int>(pct / 5);
-            std::string bar_str(bar, '#');
-            
-            std::cout << "║ " << std::setw(15) << std::left << appTypeToString(app)
-                      << std::setw(8) << std::right << count
+        const uint64_t total = stats_.total_packets;
+        for (size_t i : apps) {
+            double pct = total > 0 ? (100.0 * fs.app_packets[i] / total) : 0;
+            std::string bar(static_cast<size_t>(pct / 5), '#');
+            std::cout << "║ " << std::setw(15) << std::left << appTypeToString(static_cast<AppType>(i))
+                      << std::setw(7) << std::right << fs.app_flows[i]
+                      << std::setw(9) << fs.app_packets[i]
                       << " " << std::setw(5) << std::fixed << std::setprecision(1) << pct << "% "
-                      << std::setw(20) << std::left << bar_str << "  ║\n";
+                      << std::setw(21) << std::left << bar << "║\n";
         }
-        
         std::cout << "╚══════════════════════════════════════════════════════════════╝\n";
         
-        // Detected SNIs
-        if (!stats_.detected_snis.empty()) {
+        if (!fs.hosts.empty()) {
+            std::map<std::string, AppType> sorted(fs.hosts.begin(), fs.hosts.end());
             std::cout << "\n[Detected Domains/SNIs]\n";
-            for (const auto& [sni, app] : stats_.detected_snis) {
-                std::cout << "  - " << sni << " -> " << appTypeToString(app) << "\n";
+            for (const auto& [host, app] : sorted) {
+                std::cout << "  - " << host << " -> " << appTypeToString(app) << "\n";
             }
         }
     }
@@ -559,11 +685,12 @@ DPI Engine v2.0 - Multi-threaded Deep Packet Inspection
 Usage: )" << prog << R"( <input.pcap> <output.pcap> [options]
 
 Options:
-  --block-ip <ip>        Block source IP
-  --block-app <app>      Block application (YouTube, Facebook, etc.)
-  --block-domain <dom>   Block domain (substring match)
+  --block-ip <ip>        Block all flows to or from this IP
+  --block-app <app>      Block application (Facebook, TikTok, etc.)
+  --block-domain <dom>   Block domain and its subdomains
   --lbs <n>              Number of load balancer threads (default: 2)
   --fps <n>              FP threads per LB (default: 2)
+  --idle-timeout <sec>   Expire flows idle this long, in capture time (default: 120, 0 = off)
 
 Example:
   )" << prog << R"( capture.pcap filtered.pcap --block-app YouTube --block-ip 192.168.1.50
@@ -589,13 +716,24 @@ int main(int argc, char* argv[]) {
         else if (arg == "--block-domain" && i + 1 < argc) block_domains.push_back(argv[++i]);
         else if (arg == "--lbs" && i + 1 < argc) cfg.num_lbs = std::stoi(argv[++i]);
         else if (arg == "--fps" && i + 1 < argc) cfg.fps_per_lb = std::stoi(argv[++i]);
+        else if (arg == "--idle-timeout" && i + 1 < argc) cfg.idle_timeout_sec = std::stoul(argv[++i]);
+        else {
+            std::cerr << "Unknown or incomplete option: " << arg << "\n";
+            return 1;
+        }
+    }
+    if (cfg.num_lbs < 1 || cfg.fps_per_lb < 1) {
+        std::cerr << "--lbs and --fps must be at least 1\n";
+        return 1;
     }
     
     DPIEngine engine(cfg);
     
-    for (const auto& ip : block_ips) engine.blockIP(ip);
-    for (const auto& app : block_apps) engine.blockApp(app);
-    for (const auto& dom : block_domains) engine.blockDomain(dom);
+    bool rules_ok = true;
+    for (const auto& ip : block_ips) rules_ok &= engine.blockIP(ip);
+    for (const auto& app : block_apps) rules_ok &= engine.blockApp(app);
+    for (const auto& dom : block_domains) rules_ok &= engine.blockDomain(dom);
+    if (!rules_ok) return 1;
     
     if (!engine.process(input, output)) {
         return 1;

@@ -3,6 +3,8 @@
 #include <iomanip>
 #include <algorithm>
 #include <cctype>
+#include <unordered_map>
+#include <vector>
 
 namespace DPI {
 
@@ -56,141 +58,72 @@ std::string appTypeToString(AppType type) {
     }
 }
 
-// Map SNI/domain to application type
+std::string normalizeHost(std::string host) {
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!host.empty() && host.back() == '.') host.pop_back();
+    return host;
+}
+
+bool domainMatches(const std::string& host, const std::string& domain) {
+    if (host.size() < domain.size()) return false;
+    if (host.compare(host.size() - domain.size(), domain.size(), domain) != 0) return false;
+    return host.size() == domain.size() || host[host.size() - domain.size() - 1] == '.';
+}
+
+namespace {
+
+// Registered domains per app. Matched on label boundaries only.
+const std::unordered_map<std::string, AppType>& domainTable() {
+    static const std::unordered_map<std::string, AppType> table = [] {
+        const std::pair<AppType, std::vector<const char*>> groups[] = {
+            {AppType::GOOGLE,     {"google.com", "gstatic.com", "googleapis.com", "ggpht.com",
+                                   "gvt1.com", "googleusercontent.com"}},
+            {AppType::YOUTUBE,    {"youtube.com", "ytimg.com", "youtu.be", "googlevideo.com",
+                                   "yt3.ggpht.com"}},
+            {AppType::FACEBOOK,   {"facebook.com", "facebook.net", "fbcdn.net", "fb.com",
+                                   "fbsbx.com", "meta.com"}},
+            {AppType::INSTAGRAM,  {"instagram.com", "cdninstagram.com"}},
+            {AppType::WHATSAPP,   {"whatsapp.com", "whatsapp.net", "wa.me"}},
+            {AppType::TWITTER,    {"twitter.com", "twimg.com", "x.com", "t.co"}},
+            {AppType::NETFLIX,    {"netflix.com", "nflxvideo.net", "nflximg.net", "nflxext.com"}},
+            {AppType::AMAZON,     {"amazon.com", "amazonaws.com", "cloudfront.net",
+                                   "media-amazon.com"}},
+            {AppType::MICROSOFT,  {"microsoft.com", "msn.com", "office.com", "office.net",
+                                   "azure.com", "live.com", "outlook.com", "bing.com",
+                                   "windows.net"}},
+            {AppType::APPLE,      {"apple.com", "icloud.com", "mzstatic.com"}},
+            {AppType::TELEGRAM,   {"telegram.org", "t.me"}},
+            {AppType::TIKTOK,     {"tiktok.com", "tiktokcdn.com", "musical.ly", "bytedance.com"}},
+            {AppType::SPOTIFY,    {"spotify.com", "scdn.co"}},
+            {AppType::ZOOM,       {"zoom.us", "zoom.com"}},
+            {AppType::DISCORD,    {"discord.com", "discord.gg", "discordapp.com", "discordapp.net"}},
+            {AppType::GITHUB,     {"github.com", "github.io", "githubusercontent.com"}},
+            {AppType::CLOUDFLARE, {"cloudflare.com"}},
+        };
+        std::unordered_map<std::string, AppType> t;
+        for (const auto& [app, domains] : groups) {
+            for (const char* d : domains) t.emplace(d, app);
+        }
+        return t;
+    }();
+    return table;
+}
+
+} // namespace
+
+// Longest registered suffix wins (yt3.ggpht.com -> YouTube, not Google).
 AppType sniToAppType(const std::string& sni) {
-    if (sni.empty()) return AppType::UNKNOWN;
-    
-    // Convert to lowercase for matching
-    std::string lower_sni = sni;
-    std::transform(lower_sni.begin(), lower_sni.end(), lower_sni.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    
-    // Check for known patterns
-    // Google (including YouTube, which is owned by Google)
-    if (lower_sni.find("google") != std::string::npos ||
-        lower_sni.find("gstatic") != std::string::npos ||
-        lower_sni.find("googleapis") != std::string::npos ||
-        lower_sni.find("ggpht") != std::string::npos ||
-        lower_sni.find("gvt1") != std::string::npos) {
-        return AppType::GOOGLE;
+    const std::string host = normalizeHost(sni);
+    const auto& table = domainTable();
+    for (size_t pos = 0; pos < host.size();) {
+        auto it = table.find(host.substr(pos));
+        if (it != table.end()) return it->second;
+        size_t dot = host.find('.', pos);
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
     }
-    
-    // YouTube
-    if (lower_sni.find("youtube") != std::string::npos ||
-        lower_sni.find("ytimg") != std::string::npos ||
-        lower_sni.find("youtu.be") != std::string::npos ||
-        lower_sni.find("yt3.ggpht") != std::string::npos) {
-        return AppType::YOUTUBE;
-    }
-    
-    // Facebook/Meta
-    if (lower_sni.find("facebook") != std::string::npos ||
-        lower_sni.find("fbcdn") != std::string::npos ||
-        lower_sni.find("fb.com") != std::string::npos ||
-        lower_sni.find("fbsbx") != std::string::npos ||
-        lower_sni.find("meta.com") != std::string::npos) {
-        return AppType::FACEBOOK;
-    }
-    
-    // Instagram (owned by Meta)
-    if (lower_sni.find("instagram") != std::string::npos ||
-        lower_sni.find("cdninstagram") != std::string::npos) {
-        return AppType::INSTAGRAM;
-    }
-    
-    // WhatsApp (owned by Meta)
-    if (lower_sni.find("whatsapp") != std::string::npos ||
-        lower_sni.find("wa.me") != std::string::npos) {
-        return AppType::WHATSAPP;
-    }
-    
-    // Twitter/X
-    if (lower_sni.find("twitter") != std::string::npos ||
-        lower_sni.find("twimg") != std::string::npos ||
-        lower_sni.find("x.com") != std::string::npos ||
-        lower_sni.find("t.co") != std::string::npos) {
-        return AppType::TWITTER;
-    }
-    
-    // Netflix
-    if (lower_sni.find("netflix") != std::string::npos ||
-        lower_sni.find("nflxvideo") != std::string::npos ||
-        lower_sni.find("nflximg") != std::string::npos) {
-        return AppType::NETFLIX;
-    }
-    
-    // Amazon
-    if (lower_sni.find("amazon") != std::string::npos ||
-        lower_sni.find("amazonaws") != std::string::npos ||
-        lower_sni.find("cloudfront") != std::string::npos ||
-        lower_sni.find("aws") != std::string::npos) {
-        return AppType::AMAZON;
-    }
-    
-    // Microsoft
-    if (lower_sni.find("microsoft") != std::string::npos ||
-        lower_sni.find("msn.com") != std::string::npos ||
-        lower_sni.find("office") != std::string::npos ||
-        lower_sni.find("azure") != std::string::npos ||
-        lower_sni.find("live.com") != std::string::npos ||
-        lower_sni.find("outlook") != std::string::npos ||
-        lower_sni.find("bing") != std::string::npos) {
-        return AppType::MICROSOFT;
-    }
-    
-    // Apple
-    if (lower_sni.find("apple") != std::string::npos ||
-        lower_sni.find("icloud") != std::string::npos ||
-        lower_sni.find("mzstatic") != std::string::npos ||
-        lower_sni.find("itunes") != std::string::npos) {
-        return AppType::APPLE;
-    }
-    
-    // Telegram
-    if (lower_sni.find("telegram") != std::string::npos ||
-        lower_sni.find("t.me") != std::string::npos) {
-        return AppType::TELEGRAM;
-    }
-    
-    // TikTok
-    if (lower_sni.find("tiktok") != std::string::npos ||
-        lower_sni.find("tiktokcdn") != std::string::npos ||
-        lower_sni.find("musical.ly") != std::string::npos ||
-        lower_sni.find("bytedance") != std::string::npos) {
-        return AppType::TIKTOK;
-    }
-    
-    // Spotify
-    if (lower_sni.find("spotify") != std::string::npos ||
-        lower_sni.find("scdn.co") != std::string::npos) {
-        return AppType::SPOTIFY;
-    }
-    
-    // Zoom
-    if (lower_sni.find("zoom") != std::string::npos) {
-        return AppType::ZOOM;
-    }
-    
-    // Discord
-    if (lower_sni.find("discord") != std::string::npos ||
-        lower_sni.find("discordapp") != std::string::npos) {
-        return AppType::DISCORD;
-    }
-    
-    // GitHub
-    if (lower_sni.find("github") != std::string::npos ||
-        lower_sni.find("githubusercontent") != std::string::npos) {
-        return AppType::GITHUB;
-    }
-    
-    // Cloudflare
-    if (lower_sni.find("cloudflare") != std::string::npos ||
-        lower_sni.find("cf-") != std::string::npos) {
-        return AppType::CLOUDFLARE;
-    }
-    
-    // If SNI is present but not recognized, still mark as TLS/HTTPS
-    return AppType::HTTPS;
+    return AppType::UNKNOWN;
 }
 
 } // namespace DPI

@@ -100,6 +100,15 @@ enum class AppType {
 };
 
 std::string appTypeToString(AppType type);
+
+// Lowercase, trailing dot removed.
+std::string normalizeHost(std::string host);
+
+// True if host is domain or a subdomain of it. Both must be normalized.
+// "www.microsoft.com" does not match "t.co".
+bool domainMatches(const std::string& host, const std::string& domain);
+
+// UNKNOWN if the host is not a known app domain.
 AppType sniToAppType(const std::string& sni);
 
 // ============================================================================

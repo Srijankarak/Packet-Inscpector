@@ -265,12 +265,52 @@ def main():
         
         seq_base += 1000
     
+    # Connections that close: FIN from both sides, then ACK
+    closing = [
+        ('151.101.1.69', 'stackoverflow.com'),
+        ('104.18.32.7', 'api.github.com'),
+        ('13.33.88.5', 'cdn.x.com'),
+    ]
+    for dst_ip, sni in closing:
+        src_port = random.randint(49152, 65535)
+        c2s = (create_ethernet_header(user_mac, gateway_mac), user_ip, dst_ip, src_port, 443)
+        s2c = (create_ethernet_header(gateway_mac, user_mac), dst_ip, user_ip, 443, src_port)
+        tls_data = create_tls_client_hello(sni)
+        for (eth, sip, dip, sp, dp), flags, payload in [
+            (c2s, 0x02, b''), (s2c, 0x12, b''), (c2s, 0x10, b''),
+            (c2s, 0x18, tls_data),
+            (c2s, 0x11, b''), (s2c, 0x11, b''), (c2s, 0x10, b''),  # FIN-ACK, FIN-ACK, ACK
+        ]:
+            tcp = create_tcp_header(sp, dp, seq_base, seq_base, flags)
+            ip = create_ip_header(sip, dip, 6, len(tcp) + len(payload))
+            writer.write_packet(eth + ip + tcp + payload)
+        seq_base += 10000
+
+    # Connection reset by the server
+    src_port = random.randint(49152, 65535)
+    eth = create_ethernet_header(user_mac, gateway_mac)
+    tcp = create_tcp_header(src_port, 443, seq_base, 0, 0x02)
+    writer.write_packet(eth + create_ip_header(user_ip, '203.0.113.9', 6, len(tcp)) + tcp)
+    eth = create_ethernet_header(gateway_mac, user_mac)
+    tcp = create_tcp_header(443, src_port, 0, seq_base + 1, 0x14)  # RST-ACK
+    writer.write_packet(eth + create_ip_header('203.0.113.9', user_ip, 6, len(tcp)) + tcp)
+
+    # 200 s of silence: every flow still open is idle past a 120 s timeout
+    writer.timestamp += 200
+    src_port = random.randint(49152, 65535)
+    dns_data = create_dns_query('example.org')
+    eth = create_ethernet_header(user_mac, gateway_mac)
+    udp = create_udp_header(src_port, 53, len(dns_data))
+    writer.write_packet(eth + create_ip_header(user_ip, dns_server, 17, len(udp) + len(dns_data)) + udp + dns_data)
+
     writer.close()
     print(f"Created test_dpi.pcap with test traffic")
     print(f"  - {len(tls_connections)} TLS connections with SNI")
     print(f"  - {len(http_connections)} HTTP connections")
     print(f"  - {len(dns_queries)} DNS queries")
     print(f"  - 5 packets from blocked IP {blocked_source_ip}")
+    print(f"  - {len(closing)} connections closed with FIN, 1 reset with RST")
+    print(f"  - 200 s idle gap, then 1 DNS query")
 
 
 if __name__ == '__main__':
