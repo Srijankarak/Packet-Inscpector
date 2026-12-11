@@ -18,6 +18,7 @@ add_library(dpi_core
     src/pcap_reader.cpp
     src/packet_parser.cpp
     src/sni_extractor.cpp
+    src/tcp_reassembly.cpp
     src/types.cpp
 )
 target_include_directories(dpi_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

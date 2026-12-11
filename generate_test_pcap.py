@@ -76,8 +76,13 @@ def create_udp_header(src_port, dst_port, payload_len):
     return struct.pack('>HHHH', src_port, dst_port, length, checksum)
 
 
-def create_tls_client_hello(sni):
-    """Create a TLS Client Hello with SNI extension."""
+def create_tls_client_hello(sni, key_share_len=0):
+    """Create a TLS Client Hello with SNI extension.
+
+    key_share_len > 0 adds a key_share extension of that size before the SNI,
+    as modern browsers do (X25519MLKEM768 is 1216 bytes). This makes the
+    record larger than one TCP segment.
+    """
     
     # SNI extension
     sni_bytes = sni.encode('ascii')
@@ -88,8 +93,21 @@ def create_tls_client_hello(sni):
     # Supported versions extension (TLS 1.3)
     supported_versions = struct.pack('>HHB', 0x002b, 3, 2) + struct.pack('>H', 0x0304)
     
+    # Key share, placed before SNI so the hostname lands in a later segment
+    key_share = b''
+    if key_share_len:
+        share = bytes(random.randint(0, 255) for _ in range(key_share_len))
+        entry = struct.pack('>HH', 0x11ec, len(share)) + share  # X25519MLKEM768
+        body = struct.pack('>H', len(entry)) + entry
+        key_share = struct.pack('>HH', 0x0033, len(body)) + body
+
+    # Padding (RFC 7685), as browsers send; brings large hellos to ~1800 bytes
+    padding = b''
+    if key_share_len:
+        padding = struct.pack('>HH', 0x0015, 480) + bytes(480)
+
     # All extensions
-    extensions = sni_ext + supported_versions
+    extensions = key_share + sni_ext + supported_versions + padding
     extensions_data = struct.pack('>H', len(extensions)) + extensions
     
     # Client Hello body
@@ -295,6 +313,51 @@ def main():
     tcp = create_tcp_header(443, src_port, 0, seq_base + 1, 0x14)  # RST-ACK
     writer.write_packet(eth + create_ip_header('203.0.113.9', user_ip, 6, len(tcp)) + tcp)
 
+    # ClientHellos that span several TCP segments. Each entry gives the
+    # segment byte ranges in the order they are sent.
+    split_hellos = [
+        ('104.244.42.1',  'mobile.twitter.com',  1216, 'split2'),
+        ('157.240.22.35', 'graph.facebook.com',  1216, 'split3'),
+        ('140.82.112.3',  'gist.github.com',     1216, 'retransmit'),
+        ('35.186.224.53', 'api.spotify.com',     1216, 'reorder'),
+        ('162.159.135.232', 'cdn.discordapp.com', 0,   'tiny'),
+    ]
+    for dst_ip, sni, ks_len, mode in split_hellos:
+        src_port = random.randint(49152, 65535)
+        c_eth = create_ethernet_header(user_mac, gateway_mac)
+        s_eth = create_ethernet_header(gateway_mac, user_mac)
+        isn = random.randint(0, 2**32 - 1)
+        hello = create_tls_client_hello(sni, ks_len)
+        n = len(hello)
+
+        def c2s(seq, flags, payload=b''):
+            tcp = create_tcp_header(src_port, 443, seq % 2**32, 1, flags)
+            ip = create_ip_header(user_ip, dst_ip, 6, len(tcp) + len(payload))
+            writer.write_packet(c_eth + ip + tcp + payload)
+
+        c2s(isn, 0x02)
+        tcp = create_tcp_header(443, src_port, 1, (isn + 1) % 2**32, 0x12)
+        writer.write_packet(s_eth + create_ip_header(dst_ip, user_ip, 6, len(tcp)) + tcp)
+        c2s(isn + 1, 0x10)
+
+        if mode == 'split2':
+            ranges = [(0, 1400), (1400, n)]
+        elif mode == 'split3':
+            ranges = [(0, 600), (600, 1200), (1200, n)]
+        elif mode == 'retransmit':
+            ranges = [(0, 1400), (0, 1400), (1400, n)]
+        elif mode == 'reorder':
+            ranges = [(1000, n), (0, 1000)]
+        else:  # 'tiny': small hello split into 10-byte segments
+            ranges = [(i, min(i + 10, n)) for i in range(0, n, 10)]
+        for a, b in ranges:
+            c2s(isn + 1 + a, 0x18, hello[a:b])
+
+        # Server reply after the handshake completes
+        reply = bytes([0x16, 0x03, 0x03, 0x00, 0x20]) + bytes(32)
+        tcp = create_tcp_header(443, src_port, 1, (isn + 1 + n) % 2**32, 0x18)
+        writer.write_packet(s_eth + create_ip_header(dst_ip, user_ip, 6, len(tcp) + len(reply)) + tcp + reply)
+
     # 200 s of silence: every flow still open is idle past a 120 s timeout
     writer.timestamp += 200
     src_port = random.randint(49152, 65535)
@@ -310,6 +373,7 @@ def main():
     print(f"  - {len(dns_queries)} DNS queries")
     print(f"  - 5 packets from blocked IP {blocked_source_ip}")
     print(f"  - {len(closing)} connections closed with FIN, 1 reset with RST")
+    print(f"  - {len(split_hellos)} ClientHellos split across TCP segments")
     print(f"  - 200 s idle gap, then 1 DNS query")
 
 

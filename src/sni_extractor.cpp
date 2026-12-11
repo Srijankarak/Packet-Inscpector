@@ -42,6 +42,17 @@ bool SNIExtractor::isTLSClientHello(const uint8_t* payload, size_t length) {
     return true;
 }
 
+std::optional<size_t> SNIExtractor::clientHelloRecordSize(const uint8_t* payload, size_t length) {
+    if (length < 6) return std::nullopt;
+    if (payload[0] != CONTENT_TYPE_HANDSHAKE) return std::nullopt;
+    uint16_t version = readUint16BE(payload + 1);
+    if (version < 0x0300 || version > 0x0304) return std::nullopt;
+    if (payload[5] != HANDSHAKE_CLIENT_HELLO) return std::nullopt;
+    size_t total = 5 + static_cast<size_t>(readUint16BE(payload + 3));
+    if (total > MAX_RECORD_SIZE) return std::nullopt;
+    return total;
+}
+
 std::optional<std::string> SNIExtractor::extract(const uint8_t* payload, size_t length) {
     if (!isTLSClientHello(payload, length)) {
         return std::nullopt;

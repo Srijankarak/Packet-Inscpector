@@ -23,6 +23,7 @@
 #include "pcap_reader.h"
 #include "packet_parser.h"
 #include "sni_extractor.h"
+#include "tcp_reassembly.h"
 #include "types.h"
 
 using namespace PacketAnalyzer;
@@ -85,6 +86,7 @@ struct Packet {
     FiveTuple tuple{};
     std::vector<uint8_t> data;
     uint8_t tcp_flags = 0;
+    uint32_t tcp_seq = 0;
     size_t payload_offset = 0;
     size_t payload_length = 0;
     bool dropped = false;  // Set by FP; dropped packets still reach the writer for ordering
@@ -105,6 +107,11 @@ struct FlowEntry {
     bool classified = false;
     bool fin_a = false;      // FIN seen from flow.tuple's source
     bool fin_b = false;      // FIN seen from the other side
+    // Pending ClientHello that spans several segments. Freed once resolved.
+    std::unique_ptr<StreamPrefix> hello;
+    uint32_t client_isn = 0;
+    bool client_isn_known = false;
+    bool hello_size_known = false;
 };
 
 // =============================================================================
@@ -205,6 +212,9 @@ struct FlowStats {
     uint64_t flows_timed_out = 0;
     uint64_t flows_at_end = 0;    // Still active when input ended
     uint64_t peak_flows = 0;
+    uint64_t hellos_split = 0;        // ClientHello spanned several segments
+    uint64_t hellos_reassembled = 0;
+    uint64_t hellos_failed = 0;       // Gave up (gap, too many segments, bad record)
     std::array<uint64_t, static_cast<size_t>(AppType::APP_COUNT)> app_packets{};
     std::array<uint64_t, static_cast<size_t>(AppType::APP_COUNT)> app_flows{};
     std::unordered_map<std::string, AppType> hosts;
@@ -217,6 +227,9 @@ struct FlowStats {
         flows_timed_out += o.flows_timed_out;
         flows_at_end += o.flows_at_end;
         peak_flows += o.peak_flows;  // Upper bound on the global peak
+        hellos_split += o.hellos_split;
+        hellos_reassembled += o.hellos_reassembled;
+        hellos_failed += o.hellos_failed;
         for (size_t i = 0; i < app_packets.size(); i++) {
             app_packets[i] += o.app_packets[i];
             app_flows[i] += o.app_flows[i];
@@ -283,6 +296,11 @@ private:
             flow.bytes += pkt.data.size();
             flow.last_seen = pkt.ts_sec;
             
+            if (pkt.tuple.protocol == 6 && (pkt.tcp_flags & TCPFlags::SYN) &&
+                !(pkt.tcp_flags & TCPFlags::ACK) && !flow.client_isn_known) {
+                flow.client_isn = pkt.tcp_seq;
+                flow.client_isn_known = true;
+            }
             if (!flow.classified) {
                 classifyFlow(pkt, flow);
             }
@@ -350,11 +368,8 @@ private:
     void classifyFlow(const Packet& pkt, FlowEntry& flow) {
         const uint8_t* payload = pkt.data.data() + pkt.payload_offset;
         
-        if (pkt.tuple.dst_port == 443 && pkt.payload_length > 5) {
-            if (auto sni = SNIExtractor::extract(payload, pkt.payload_length)) {
-                setHost(flow, *sni, AppType::HTTPS);
-                return;
-            }
+        if (pkt.tuple.dst_port == 443 && pkt.payload_length > 0 && pkt.tuple.protocol == 6) {
+            if (classifyTls(pkt, payload, flow)) return;
         }
         
         if (pkt.tuple.dst_port == 80 && pkt.payload_length > 10) {
@@ -376,6 +391,63 @@ private:
         } else if (pkt.tuple.dst_port == 80 || pkt.tuple.src_port == 80) {
             flow.app_type = AppType::HTTP;
         }
+    }
+    
+    // Returns true once the flow is classified from its ClientHello.
+    // A ClientHello larger than one segment is reassembled. The record starts
+    // at the segment carrying its header; if a later piece arrives first, the
+    // start is taken from the SYN (client ISN + 1).
+    bool classifyTls(const Packet& pkt, const uint8_t* payload, FlowEntry& flow) {
+        if (!flow.hello) {
+            auto size = SNIExtractor::clientHelloRecordSize(payload, pkt.payload_length);
+            if (size && *size <= pkt.payload_length) {
+                auto sni = SNIExtractor::extract(payload, pkt.payload_length);
+                if (!sni) return giveUp(flow);
+                setHost(flow, *sni, AppType::HTTPS);
+                return true;
+            }
+            if (size) {
+                flow.hello = std::make_unique<StreamPrefix>(pkt.tcp_seq, *size);
+                flow.hello_size_known = true;
+            } else if (flow.client_isn_known && pkt.tcp_seq != flow.client_isn + 1 &&
+                       pkt.payload_length > 0) {
+                flow.hello = std::make_unique<StreamPrefix>(flow.client_isn + 1,
+                                                            SNIExtractor::MAX_RECORD_SIZE);
+                flow.hello_size_known = false;
+            } else {
+                return giveUp(flow);  // Not a ClientHello
+            }
+            stats_.hellos_split++;
+        }
+        
+        auto status = flow.hello->add(pkt.tcp_seq, payload, pkt.payload_length);
+        
+        if (!flow.hello_size_known && status == StreamPrefix::Status::InProgress &&
+            flow.hello->contiguous() >= 6) {
+            const auto& buf = flow.hello->data();
+            auto size = SNIExtractor::clientHelloRecordSize(buf.data(), flow.hello->contiguous());
+            if (!size) return giveUp(flow);
+            flow.hello_size_known = true;
+            status = flow.hello->shrink(*size);
+        }
+        if (status == StreamPrefix::Status::InProgress) return false;
+        if (status == StreamPrefix::Status::Failed) return giveUp(flow);
+        
+        const auto& rec = flow.hello->data();
+        auto sni = SNIExtractor::extract(rec.data(), rec.size());
+        if (!sni) return giveUp(flow);
+        flow.hello.reset();
+        stats_.hellos_reassembled++;
+        setHost(flow, *sni, AppType::HTTPS);
+        return true;
+    }
+    
+    // Stops TLS inspection for this flow; it keeps its port-based label.
+    bool giveUp(FlowEntry& flow) {
+        if (flow.hello) stats_.hellos_failed++;
+        flow.hello.reset();
+        flow.classified = true;
+        return false;
     }
     
     static void setHost(FlowEntry& flow, const std::string& host, AppType fallback) {
@@ -542,6 +614,7 @@ public:
             pkt.ts_sec = raw.header.ts_sec;
             pkt.ts_usec = raw.header.ts_usec;
             pkt.tcp_flags = parsed.tcp_flags;
+            pkt.tcp_seq = parsed.seq_number;
             pkt.data = std::move(raw.data);
             
             pkt.tuple.src_ip = parsed.src_ip;
@@ -627,6 +700,9 @@ private:
         row("  Idle timeout:", fs.flows_timed_out);
         row("  Active at end:", fs.flows_at_end);
         row("Peak flows (sum/FP):", fs.peak_flows);
+        row("Split ClientHellos:", fs.hellos_split);
+        row("  Reassembled:", fs.hellos_reassembled);
+        row("  Failed:", fs.hellos_failed);
         
         std::cout << sep;
         std::cout << "║ THREAD STATISTICS                                            ║\n";

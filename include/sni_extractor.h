@@ -51,6 +51,13 @@ public:
     
     // Check if this looks like a TLS Client Hello
     static bool isTLSClientHello(const uint8_t* payload, size_t length);
+    
+    // If payload starts a TLS handshake record holding a ClientHello, returns
+    // the total record size (header + body), which may exceed length.
+    // Needs at least 6 bytes. Used to decide whether to reassemble.
+    static std::optional<size_t> clientHelloRecordSize(const uint8_t* payload, size_t length);
+    
+    static constexpr size_t MAX_RECORD_SIZE = 5 + 16384 + 2048;  // RFC 8446 5.2 limit
 
 
 private:
