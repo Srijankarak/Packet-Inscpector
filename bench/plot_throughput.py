@@ -69,11 +69,11 @@ def main():
          f'Higher is better.</text>']
 
     # Legend
-    lx = W - RIGHT - 250
+    lx = W - RIGHT - 210
     s.append(f'<rect class="before" x="{lx}" y="16" width="12" height="12" rx="2"/>'
-             f'<text class="legend" x="{lx + 18}" y="26">Day 6 (per-packet)</text>'
-             f'<rect class="after" x="{lx + 140}" y="16" width="12" height="12" rx="2"/>'
-             f'<text class="legend" x="{lx + 158}" y="26">Day 7 (batched)</text>')
+             f'<text class="legend" x="{lx + 18}" y="26">Per-packet</text>'
+             f'<rect class="after" x="{lx + 110}" y="16" width="12" height="12" rx="2"/>'
+             f'<text class="legend" x="{lx + 128}" y="26">Batched</text>')
 
     for v in (0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
         y = sy(v)
@@ -88,7 +88,7 @@ def main():
         for val, cls, x in ((before[c], 'before', cx - bw - gap / 2),
                             (after[c], 'after', cx + gap / 2)):
             y = sy(val)
-            s.append(f'<g><title>{c} {"Day 6" if cls == "before" else "Day 7"}: {val:.3f} Mpps</title>'
+            s.append(f'<g><title>{c} {"Per-packet" if cls == "before" else "Batched"}: {val:.3f} Mpps</title>'
                      + bar(x, y, bw, TOP + plot_h - y, cls) + '</g>')
             if c in LABELED:
                 s.append(f'<text class="value" x="{x + bw / 2:.1f}" y="{y - 5:.1f}" '

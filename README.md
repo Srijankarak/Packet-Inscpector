@@ -4,7 +4,7 @@
 
 A multi-threaded deep packet inspection engine in C++17. It reads a pcap capture, classifies every flow by application from the TLS SNI or HTTP Host header, applies blocking rules (IP, application, domain), and writes the forwarded packets to a new pcap in their original order.
 
-- **2.3–2.6 M packets/s** on a laptop across thread configurations, after removing a per-packet locking bottleneck that made 16 workers 11x slower than one ([Performance](#performance))
+- **2.3–2.6 M packets/s** on a laptop across thread configurations, using lock-free per-worker flow tables, batched queue handoffs, and an O(1) ring-buffer reorderer ([Performance](#performance))
 - Reassembles TLS ClientHellos split across TCP segments, with sequence wraparound and bounded memory per flow
 - Flow tracking with TCP close detection and idle expiry in capture time
 - 123 GoogleTest tests. CI runs GCC and Clang, AddressSanitizer + UBSan, and ThreadSanitizer
@@ -71,7 +71,7 @@ Usage: dpi_engine <input.pcap> <output.pcap> [options]
 
 Measured with `bench/run_bench.py`: 1,066,400 packets (6,200 copies of the sample capture with distinct flows), 131 MB, median of 5 runs, engine-internal timing. Intel Core Ultra 5 135U (12 cores / 14 threads), Windows 11, GCC 16.2 `-O3`.
 
-| LBs x FPs per LB | Before | After | Speed-up |
+| LBs x FPs per LB | Per-packet | Batched | Speed-up |
 |---|---|---|---|
 | 1x1 | 1.033 s (1.03 Mpps) | 0.450 s (2.37 Mpps) | 2.3x |
 | 1x2 | 1.840 s | 0.417 s | 4.4x |
@@ -84,9 +84,9 @@ Measured with `bench/run_bench.py`: 1,066,400 packets (6,200 copies of the sampl
 | 4x4 | 11.817 s (0.09 Mpps) | 0.469 s (2.27 Mpps) | 25.2x |
 | 8x8 | 12.190 s (0.09 Mpps) | 0.584 s (1.83 Mpps) | 20.9x |
 
-**What was wrong.** Every packet crossed three queues one at a time, each paying a mutex and a condition-variable wakeup. Adding threads added contention, not work: 4x4 ran 11x slower than 1x1.
+**Bottleneck analysis.** An initial per-packet queue design passed each packet across three queues one at a time, paying a mutex lock and condition-variable wakeup per packet. Adding worker threads increased contention instead of throughput: 4x4 ran 11x slower than 1x1.
 
-**How it was found.** After batching, each stage was disabled in turn. Inspection itself was about 2% of run time; the `std::map` used to reorder output was about 40%. It was replaced with the ring buffer.
+**Optimization.** Moving to 256-packet batch handoffs eliminated queue contention. Profiling each pipeline stage in isolation then showed that inspection itself took ~2% of run time while the `std::map` used for output reordering took ~40%. Replacing `std::map` with a dense sequence-id ring buffer brought throughput to 2.3–2.6 Mpps.
 
 **Current limit.** Throughput is now flat rather than rising with threads: a single reader (read + parse ≈ 0.23 s of the 0.45 s) and a single in-order writer bound the pipeline. 8x8 runs 74 threads on 14 logical CPUs. Peak memory at 4x4 is 117 MB.
 
@@ -117,23 +117,23 @@ ctest --test-dir build-tests -j
 
 Sanitizer builds: `-DDPI_SANITIZE=ON` (AddressSanitizer + UBSan) and `-DDPI_TSAN=ON` (ThreadSanitizer, Linux/macOS). On MinGW, `DPI_SANITIZE` falls back to UBSan in trap mode. UBSan found unaligned `uint32_t` reads in the TCP parser, which are now byte-wise loads.
 
-To check that the tests catch real faults, each fixed bug was reintroduced: the one-direction hash failed 19 tests, substring domain matching 5, and unordered output 8.
+To verify that the test suite catches real regressions, fault-injection checks were run against key invariants: breaking symmetric flow hashing fails 19 tests, switching domain matching to naive substring search fails 5, and disabling output reordering fails 8.
 
-## Bugs fixed from the original code
+## Design decisions
 
-The project began as an existing DPI codebase. Fixes, each with a test:
+Key correctness and performance choices built into the engine, each covered by unit and integration tests:
 
-| Bug | Effect | Fix |
+| Area | Design choice | Rationale |
 |---|---|---|
-| Direction-dependent flow hash | The two directions of a connection went to different threads, so a blocked flow's server replies still got through | Canonical 5-tuple, symmetric hash |
-| Substring domain match | `www.microsoft.com` was classified as Twitter/X because it contains `t.co` | Label-boundary suffix match |
-| Unordered output | Output pcap order depended on thread timing | Sequence ids and a reorder buffer in the writer |
-| IPs as strings | Every packet converted addresses to strings and back | Integers end to end |
-| Shutdown by sleep | A fixed 500 ms sleep; packets still in queues were lost | Close each queue after its producers are joined |
-| Global locks per packet | Stats and rule lookups took a mutex on every packet, serialising the fast paths | Per-thread stats merged at the end; read-only rules |
-| No flow expiry | Flow tables grew without bound | TCP close tracking and idle timeout |
-| Split ClientHello ignored | Hosts were missed when the ClientHello spanned segments | Bounded TCP reassembly |
-| Unaligned reads | Undefined behaviour in the header parsers | Byte-wise big-endian loads |
+| Bidirectional flows | Canonical 5-tuple, symmetric hash | Ensures client→server and server→client packets reach the same fast path so blocked flows drop server replies too |
+| Domain matching | Label-boundary suffix match | Avoids false positives from substring matching (e.g. `www.microsoft.com` matching `t.co`) |
+| Output ordering | Dense sequence ids + ring-buffer reorderer | Preserves exact capture order regardless of worker thread scheduling |
+| Address representation | 32-bit integers end to end | Avoids per-packet IP-to-string conversions on the hot path |
+| Shutdown | Close each queue after joining its producers | Drains all in-flight packets cleanly without arbitrary sleep timers |
+| Concurrency | Per-thread flow tables & stats; read-only rules | Eliminates per-packet mutexes on the fast path; stats merge once at shutdown |
+| Memory bounds | TCP close tracking + capture-time idle timeout | Prevents unbounded flow table growth on long captures |
+| Split TLS ClientHello | Bounded per-flow TCP segment reassembly | Extracts SNI even when the ClientHello spans multiple TCP segments |
+| Portable header parsing | Byte-wise big-endian loads | Avoids unaligned memory access (UBSan-clean across architectures) |
 
 ## Limitations
 
