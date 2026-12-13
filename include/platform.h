@@ -54,6 +54,18 @@ inline uint32_t hostToNet32(uint32_t hostValue) {
     return netToHost32(hostValue);  // Same operation
 }
 
+// Big-endian loads from a byte buffer. Safe for any alignment: casting a
+// byte pointer to uint16_t*/uint32_t* and dereferencing is undefined
+// behaviour when the address is not suitably aligned.
+inline uint16_t loadBE16(const uint8_t* p) {
+    return static_cast<uint16_t>((p[0] << 8) | p[1]);
+}
+
+inline uint32_t loadBE32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | p[3];
+}
+
 } // namespace PortableNet
 
 #endif // PLATFORM_H
