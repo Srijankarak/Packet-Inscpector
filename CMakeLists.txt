@@ -56,6 +56,7 @@ add_library(dpi_core
     src/engine.cpp
     src/pcap_reader.cpp
     src/packet_parser.cpp
+    src/report_json.cpp
     src/sni_extractor.cpp
     src/tcp_reassembly.cpp
     src/types.cpp

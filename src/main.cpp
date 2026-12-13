@@ -22,6 +22,7 @@ Options:
   --lbs <n>              Number of load balancer threads (default: 2)
   --fps <n>              FP threads per LB (default: 2)
   --idle-timeout <sec>   Expire flows idle this long, in capture time (default: 120, 0 = off)
+  --json                 Print the report as JSON instead of text
 
 Example:
   )" << prog << R"( capture.pcap filtered.pcap --block-app YouTube --block-ip 192.168.1.50
@@ -39,6 +40,7 @@ int main(int argc, char* argv[]) {
     
     DPIEngine::Config cfg;
     std::vector<std::string> block_ips, block_apps, block_domains;
+    bool json = false;
     
     for (int i = 3; i < argc; i++) {
         std::string arg = argv[i];
@@ -48,6 +50,7 @@ int main(int argc, char* argv[]) {
         else if (arg == "--lbs" && i + 1 < argc) cfg.num_lbs = std::stoi(argv[++i]);
         else if (arg == "--fps" && i + 1 < argc) cfg.fps_per_lb = std::stoi(argv[++i]);
         else if (arg == "--idle-timeout" && i + 1 < argc) cfg.idle_timeout_sec = std::stoul(argv[++i]);
+        else if (arg == "--json") json = true;
         else {
             std::cerr << "Unknown or incomplete option: " << arg << "\n";
             return 1;
@@ -58,6 +61,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     
+    cfg.quiet = json;
     DPIEngine engine(cfg);
     
     bool rules_ok = true;
@@ -70,6 +74,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     
-    std::cout << "\nOutput written to: " << output << "\n";
+    if (json) {
+        engine.printJson(std::cout);
+    } else {
+        std::cout << "\nOutput written to: " << output << "\n";
+    }
     return 0;
 }

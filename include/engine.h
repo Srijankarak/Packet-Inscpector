@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -67,8 +68,10 @@ public:
     const FlowStats& flowStats() const;
     std::vector<uint64_t> lbDispatched() const;
     std::vector<uint64_t> fpProcessed() const;
+    double elapsedSeconds() const;  // Wall time of process(), file open to last write
 
     void printReport() const;
+    void printJson(std::ostream& os) const;
 
 private:
     struct Impl;

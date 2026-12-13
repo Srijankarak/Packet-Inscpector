@@ -37,6 +37,16 @@ public:
         return item;
     }
 
+    // Non-blocking pop. nullopt if currently empty (closed or not).
+    std::optional<T> try_pop() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (queue_.empty()) return std::nullopt;
+        T item = std::move(queue_.front());
+        queue_.pop();
+        not_full_.notify_one();
+        return item;
+    }
+    
     void close() {
         std::lock_guard<std::mutex> lock(mutex_);
         closed_ = true;

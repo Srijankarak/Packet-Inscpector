@@ -58,11 +58,15 @@ public:
     
     // Check if we need to swap byte order
     bool needsByteSwap() const { return needs_byte_swap_; }
+    
+    // Suppress the summary printed by open(). Errors still go to stderr.
+    void setQuiet(bool quiet) { quiet_ = quiet; }
 
 private:
     std::ifstream file_;
     PcapGlobalHeader global_header_;
     bool needs_byte_swap_ = false;
+    bool quiet_ = false;
     
     // Helper to swap bytes if needed
     uint16_t maybeSwap16(uint16_t value);

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <fstream>
 #include <iomanip>
@@ -40,6 +41,68 @@ struct Packet {
     size_t payload_length = 0;
     bool dropped = false;  // Set by FP; dropped packets still reach the writer for ordering
     bool tick = false;     // Clock-only message: advances capture time for idle expiry
+};
+
+using PacketBatch = std::vector<Packet>;
+
+// Packets per queue push at every stage. One lock and one wakeup per batch
+// instead of per packet.
+constexpr size_t kBatch = 256;
+
+// Bounded in batches. 64 batches x 256 packets caps each queue at ~16k packets.
+constexpr size_t kQueueBatches = 64;
+
+// Releases packets in id order. Ids are dense and in-flight count is bounded
+// by queue capacity, so slots are indexed by id. Grows if a packet lands past
+// the current window.
+class ReorderWindow {
+public:
+    explicit ReorderWindow(size_t capacity = 1 << 16) : slots_(capacity) {}
+    
+    void insert(Packet&& pkt) {
+        const uint32_t ahead = pkt.id - next_id_;
+        if (ahead >= slots_.size()) grow(ahead + 1);
+        Slot& s = slots_[pkt.id & (slots_.size() - 1)];
+        s.pkt = std::move(pkt);
+        s.full = true;
+        pending_++;
+    }
+    
+    // Calls emit(pkt) for each packet that is next in order.
+    template <typename Emit>
+    void release(Emit&& emit) {
+        for (;;) {
+            Slot& s = slots_[next_id_ & (slots_.size() - 1)];
+            if (!s.full) return;
+            emit(s.pkt);
+            s.pkt = Packet{};
+            s.full = false;
+            pending_--;
+            next_id_++;
+        }
+    }
+    
+    size_t pending() const { return pending_; }
+    uint32_t nextId() const { return next_id_; }
+
+private:
+    struct Slot {
+        Packet pkt;
+        bool full = false;
+    };
+    std::vector<Slot> slots_;  // Size is a power of two
+    uint32_t next_id_ = 0;
+    size_t pending_ = 0;
+    
+    void grow(size_t needed) {
+        size_t cap = slots_.size();
+        while (cap < needed) cap *= 2;
+        std::vector<Slot> bigger(cap);
+        for (auto& s : slots_) {
+            if (s.full) bigger[s.pkt.id & (cap - 1)] = std::move(s);
+        }
+        slots_ = std::move(bigger);
+    }
 };
 
 // =============================================================================
@@ -149,7 +212,7 @@ private:
 // =============================================================================
 class FastPath {
 public:
-    FastPath(int id, const Rules* rules, uint32_t idle_timeout_sec, TSQueue<Packet>* output_queue)
+    FastPath(int id, const Rules* rules, uint32_t idle_timeout_sec, TSQueue<PacketBatch>* output_queue)
         : id_(id), rules_(rules), idle_timeout_(idle_timeout_sec), output_queue_(output_queue) {}
     
     void start() { thread_ = std::thread(&FastPath::run, this); }
@@ -160,7 +223,7 @@ public:
         if (thread_.joinable()) thread_.join();
     }
     
-    TSQueue<Packet>& queue() { return input_queue_; }
+    TSQueue<PacketBatch>& queue() { return input_queue_; }
     
     uint64_t processed() const { return processed_; }
     
@@ -173,66 +236,87 @@ private:
     int id_;
     const Rules* rules_;
     uint32_t idle_timeout_;
-    TSQueue<Packet>* output_queue_;
-    TSQueue<Packet> input_queue_;
+    TSQueue<PacketBatch>* output_queue_;
+    TSQueue<PacketBatch> input_queue_{kQueueBatches};
     FlowTable flows_;
+    PacketBatch out_;
     FlowStats stats_;
     uint32_t last_sweep_ = 0;
     
     std::thread thread_;
     std::atomic<uint64_t> processed_{0};
     
+    // Flushes the pending output batch whenever input runs dry, so the writer
+    // never waits on a packet that is sitting in a partly filled batch.
     void run() {
-        while (auto pkt_opt = input_queue_.pop()) {
-            Packet& pkt = *pkt_opt;
-            sweepIdle(pkt.ts_sec);
-            if (pkt.tick) continue;
-            processed_++;
-            
-            // Keyed by canonical tuple: both directions share one entry,
-            // so a block decision covers the whole flow.
-            auto [it, inserted] = flows_.try_emplace(pkt.tuple.canonical());
-            FlowEntry& flow = it->second;
-            if (inserted) {
-                flow.tuple = pkt.tuple;  // Direction of first packet seen
-                stats_.flows_created++;
-                stats_.peak_flows = std::max<uint64_t>(stats_.peak_flows, flows_.size());
+        for (;;) {
+            auto batch = input_queue_.try_pop();
+            if (!batch) {
+                flushOutput();
+                batch = input_queue_.pop();
+                if (!batch) break;
             }
-            flow.packets++;
-            flow.bytes += pkt.data.size();
-            flow.last_seen = pkt.ts_sec;
-            
-            if (pkt.tuple.protocol == 6 && (pkt.tcp_flags & TCPFlags::SYN) &&
-                !(pkt.tcp_flags & TCPFlags::ACK) && !flow.client_isn_known) {
-                flow.client_isn = pkt.tcp_seq;
-                flow.client_isn_known = true;
-            }
-            if (!flow.classified) {
-                classifyFlow(pkt, flow);
-            }
-            if (!flow.blocked) {
-                flow.blocked = rules_->isBlocked(pkt.tuple, flow.app_type, flow.sni);
-            }
-            
-            if (flow.blocked) {
-                stats_.dropped++;
-                pkt.dropped = true;
-            } else {
-                stats_.forwarded++;
-            }
-            
-            const bool closed = trackTcpClose(pkt, flow);
-            if (pkt.dropped) pkt.data = {};  // Writer only needs the id
-            output_queue_->push(std::move(pkt));
-            
-            if (closed) {
-                stats_.flows_closed++;
-                retire(it);
-            }
+            for (Packet& pkt : *batch) process(pkt);
         }
         
+        flushOutput();
         stats_.flows_at_end = flows_.size();
         for (auto it = flows_.begin(); it != flows_.end();) it = retire(it);
+    }
+    
+    void process(Packet& pkt) {
+        sweepIdle(pkt.ts_sec);
+        if (pkt.tick) return;
+        processed_++;
+        
+        // Keyed by canonical tuple: both directions share one entry,
+        // so a block decision covers the whole flow.
+        auto [it, inserted] = flows_.try_emplace(pkt.tuple.canonical());
+        FlowEntry& flow = it->second;
+        if (inserted) {
+            flow.tuple = pkt.tuple;  // Direction of first packet seen
+            stats_.flows_created++;
+            stats_.peak_flows = std::max<uint64_t>(stats_.peak_flows, flows_.size());
+        }
+        flow.packets++;
+        flow.bytes += pkt.data.size();
+        flow.last_seen = pkt.ts_sec;
+        
+        if (pkt.tuple.protocol == 6 && (pkt.tcp_flags & TCPFlags::SYN) &&
+            !(pkt.tcp_flags & TCPFlags::ACK) && !flow.client_isn_known) {
+            flow.client_isn = pkt.tcp_seq;
+            flow.client_isn_known = true;
+        }
+        if (!flow.classified) {
+            classifyFlow(pkt, flow);
+        }
+        if (!flow.blocked) {
+            flow.blocked = rules_->isBlocked(pkt.tuple, flow.app_type, flow.sni);
+        }
+        
+        if (flow.blocked) {
+            stats_.dropped++;
+            pkt.dropped = true;
+        } else {
+            stats_.forwarded++;
+        }
+        
+        const bool closed = trackTcpClose(pkt, flow);
+        if (pkt.dropped) pkt.data = {};  // Writer only needs the id
+        out_.push_back(std::move(pkt));
+        if (out_.size() >= kBatch) flushOutput();
+        
+        if (closed) {
+            stats_.flows_closed++;
+            retire(it);
+        }
+    }
+    
+    void flushOutput() {
+        if (out_.empty()) return;
+        output_queue_->push(std::move(out_));
+        out_ = {};
+        out_.reserve(kBatch);
     }
     
     // True once the connection is fully closed (FIN both ways, or RST).
@@ -371,7 +455,7 @@ private:
 class LoadBalancer {
 public:
     LoadBalancer(int id, std::vector<FastPath*> fps)
-        : id_(id), fps_(std::move(fps)), num_fps_(fps_.size()) {}
+        : id_(id), fps_(std::move(fps)), num_fps_(fps_.size()), out_(num_fps_) {}
     
     void start() { thread_ = std::thread(&LoadBalancer::run, this); }
     
@@ -381,7 +465,7 @@ public:
         if (thread_.joinable()) thread_.join();
     }
     
-    TSQueue<Packet>& queue() { return input_queue_; }
+    TSQueue<PacketBatch>& queue() { return input_queue_; }
     
     uint64_t dispatched() const { return dispatched_; }
 
@@ -389,25 +473,50 @@ private:
     int id_;
     std::vector<FastPath*> fps_;
     size_t num_fps_;
-    TSQueue<Packet> input_queue_;
+    TSQueue<PacketBatch> input_queue_{kQueueBatches};
+    std::vector<PacketBatch> out_;  // Pending batch per FP
     
     std::thread thread_;
     std::atomic<uint64_t> dispatched_{0};
     
+    void flush(size_t i) {
+        if (out_[i].empty()) return;
+        fps_[i]->queue().push(std::move(out_[i]));
+        out_[i] = {};
+        out_[i].reserve(kBatch);
+    }
+    
+    void flushAll() {
+        for (size_t i = 0; i < num_fps_; i++) flush(i);
+    }
+    
+    // Same flush-when-idle rule as FastPath, so no packet waits in a partly
+    // filled batch while this thread is blocked.
     void run() {
-        while (auto pkt_opt = input_queue_.pop()) {
-            if (pkt_opt->tick) {
-                for (auto* fp : fps_) fp->queue().push(*pkt_opt);
-                continue;
+        for (;;) {
+            auto batch = input_queue_.try_pop();
+            if (!batch) {
+                flushAll();
+                batch = input_queue_.pop();
+                if (!batch) break;
             }
-            // Low bits already chose the LB; use high bits for the FP so the
-            // two choices are independent.
-            FiveTupleHash hasher;
-            size_t fp_idx = (static_cast<uint64_t>(hasher(pkt_opt->tuple)) >> 32) % num_fps_;
-            
-            fps_[fp_idx]->queue().push(std::move(*pkt_opt));
-            dispatched_++;
+            for (Packet& pkt : *batch) {
+                if (pkt.tick) {
+                    // Every FP must see the tick after all earlier packets.
+                    for (size_t i = 0; i < num_fps_; i++) out_[i].push_back(pkt);
+                    flushAll();
+                    continue;
+                }
+                // Low bits already chose the LB; use high bits for the FP so the
+                // two choices are independent.
+                FiveTupleHash hasher;
+                size_t fp_idx = (static_cast<uint64_t>(hasher(pkt.tuple)) >> 32) % num_fps_;
+                out_[fp_idx].push_back(std::move(pkt));
+                if (out_[fp_idx].size() >= kBatch) flush(fp_idx);
+                dispatched_++;
+            }
         }
+        flushAll();
     }
 };
 
@@ -439,10 +548,11 @@ struct DPIEngine::Impl {
     Rules rules;
     ReaderStats reader_stats;
     FlowStats flow_stats;
-    TSQueue<Packet> output_queue;
+    TSQueue<PacketBatch> output_queue{kQueueBatches};
     std::vector<std::unique_ptr<FastPath>> fps;
     std::vector<std::unique_ptr<LoadBalancer>> lbs;
     bool ran = false;
+    double elapsed_sec = 0;
     
     bool process(const std::string& input_file, const std::string& output_file);
 };
@@ -488,7 +598,10 @@ bool DPIEngine::blockDomain(const std::string& dom) { return impl_->rules.blockD
 bool DPIEngine::process(const std::string& input_file, const std::string& output_file) {
     if (impl_->ran) return false;
     impl_->ran = true;
-    if (!impl_->process(input_file, output_file)) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = impl_->process(input_file, output_file);
+    impl_->elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!ok) return false;
     if (!impl_->cfg.quiet) printReport();
     return true;
 }
@@ -502,6 +615,8 @@ std::vector<uint64_t> DPIEngine::lbDispatched() const {
     return v;
 }
 
+double DPIEngine::elapsedSeconds() const { return impl_->elapsed_sec; }
+
 std::vector<uint64_t> DPIEngine::fpProcessed() const {
     std::vector<uint64_t> v;
     for (const auto& fp : impl_->fps) v.push_back(fp->processed());
@@ -511,6 +626,7 @@ std::vector<uint64_t> DPIEngine::fpProcessed() const {
 bool DPIEngine::Impl::process(const std::string& input_file, const std::string& output_file) {
     // Open input
     PcapReader reader;
+    reader.setQuiet(cfg.quiet);
     if (!reader.open(input_file)) return false;
     
     // Open output
@@ -532,28 +648,24 @@ bool DPIEngine::Impl::process(const std::string& input_file, const std::string& 
     // strictly in input order. Every id arrives (dropped ones included),
     // so the buffer never stalls. Its size is bounded by in-flight packets.
     std::thread output_thread([&]() {
-        std::map<uint32_t, Packet> pending;
-        uint32_t next_id = 0;
-        while (auto pkt_opt = output_queue.pop()) {
-            pending.emplace(pkt_opt->id, std::move(*pkt_opt));
-            for (auto it = pending.begin();
-                 it != pending.end() && it->first == next_id;
-                 it = pending.erase(it), ++next_id) {
-                const Packet& pkt = it->second;
-                if (pkt.dropped) continue;
-                
-                PcapPacketHeader phdr;
-                phdr.ts_sec = pkt.ts_sec;
-                phdr.ts_usec = pkt.ts_usec;
-                phdr.incl_len = static_cast<uint32_t>(pkt.data.size());
-                phdr.orig_len = static_cast<uint32_t>(pkt.data.size());
-                output.write(reinterpret_cast<const char*>(&phdr), sizeof(phdr));
-                output.write(reinterpret_cast<const char*>(pkt.data.data()), pkt.data.size());
-            }
+        ReorderWindow window;
+        auto emit = [&](const Packet& pkt) {
+            if (pkt.dropped) return;
+            PcapPacketHeader phdr;
+            phdr.ts_sec = pkt.ts_sec;
+            phdr.ts_usec = pkt.ts_usec;
+            phdr.incl_len = static_cast<uint32_t>(pkt.data.size());
+            phdr.orig_len = static_cast<uint32_t>(pkt.data.size());
+            output.write(reinterpret_cast<const char*>(&phdr), sizeof(phdr));
+            output.write(reinterpret_cast<const char*>(pkt.data.data()), pkt.data.size());
+        };
+        while (auto batch = output_queue.pop()) {
+            for (Packet& pkt : *batch) window.insert(std::move(pkt));
+            window.release(emit);
         }
-        if (!pending.empty()) {
-            std::cerr << "[Writer] " << pending.size() << " packets never released (missing id "
-                      << next_id << ")\n";
+        if (window.pending()) {
+            std::cerr << "[Writer] " << window.pending() << " packets never released (missing id "
+                      << window.nextId() << ")\n";
         }
     });
     
@@ -563,6 +675,13 @@ bool DPIEngine::Impl::process(const std::string& input_file, const std::string& 
     ParsedPacket parsed;
     uint32_t pkt_id = 0;
     uint32_t clock = 0;
+    std::vector<PacketBatch> to_lb(lbs.size());
+    auto flushLb = [&](size_t i) {
+        if (to_lb[i].empty()) return;
+        lbs[i]->queue().push(std::move(to_lb[i]));
+        to_lb[i] = {};
+        to_lb[i].reserve(kBatch);
+    };
     
     while (reader.readNextPacket(raw)) {
         if (!PacketParser::parse(raw, parsed)) continue;
@@ -598,14 +717,19 @@ bool DPIEngine::Impl::process(const std::string& input_file, const std::string& 
             Packet tick;
             tick.tick = true;
             tick.ts_sec = clock;
-            for (auto& lb : lbs) lb->queue().push(tick);
+            for (size_t i = 0; i < lbs.size(); i++) {
+                to_lb[i].push_back(tick);
+                flushLb(i);
+            }
         }
         
         // Dispatch to LB (hash-based)
         FiveTupleHash hasher;
         size_t lb_idx = hasher(pkt.tuple) % lbs.size();
-        lbs[lb_idx]->queue().push(std::move(pkt));
+        to_lb[lb_idx].push_back(std::move(pkt));
+        if (to_lb[lb_idx].size() >= kBatch) flushLb(lb_idx);
     }
+    for (size_t i = 0; i < lbs.size(); i++) flushLb(i);
     
     if (!cfg.quiet) std::cout << "[Reader] Done reading " << pkt_id << " packets\n";
     reader.close();
