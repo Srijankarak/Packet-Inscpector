@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-release
+            cc: gcc
+            cxx: g++
+            build_type: Release
+            flags: ""
+          - name: clang-release
+            cc: clang
+            cxx: clang++
+            build_type: Release
+            flags: ""
+          - name: asan-ubsan
+            cc: clang
+            cxx: clang++
+            build_type: Debug
+            flags: -DDPI_SANITIZE=ON
+          - name: tsan
+            cc: clang
+            cxx: clang++
+            build_type: Debug
+            flags: -DDPI_TSAN=ON
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      # Ubuntu 24.04 kernels use 32 bits of mmap randomisation, which breaks
+      # the TSan shadow memory layout.
+      - name: Reduce ASLR entropy for TSan
+        if: matrix.name == 'tsan'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DDPI_BUILD_TESTS=ON
+          ${{ matrix.flags }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure -j "$(nproc)"
+
+      - name: Sample capture end to end
+        run: |
+          ./build/dpi_engine test_dpi.pcap out.pcap --lbs 2 --fps 2 --block-app YouTube --json > report.json
+          python3 - <<'PY'
+          import json
+          r = json.load(open("report.json"))["packets"]
+          assert r["total"] == 172, r
+          assert r["dropped"] == 3, r
+          assert r["forwarded"] + r["dropped"] == r["total"], r
+          print("ok", r)
+          PY
+
+  benchmark-smoke:
+    name: benchmark-smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      # Shared CI runners are noisy: this checks the benchmark runs and the
+      # counts add up, not the timings.
+      - name: Run benchmark
+        run: >
+          python3 bench/run_bench.py --engine build/dpi_engine
+          --copies 500 --runs 1 --configs 1x1,2x2,4x4
+          --csv bench.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-csv
+          path: bench.csv

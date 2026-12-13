@@ -73,6 +73,7 @@ def main():
     ap.add_argument('--capture', help='reuse this capture instead of generating one')
     ap.add_argument('--rules', default='--block-app YouTube', help='extra engine arguments')
     args = ap.parse_args()
+    args.engine = os.path.abspath(args.engine)
 
     tmpdir = None
     capture = args.capture

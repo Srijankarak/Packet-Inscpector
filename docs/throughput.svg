@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" width="760" height="380" role="img" aria-label="Throughput in million packets per second by thread configuration, before and after batching">
+<style>
+  .surface { fill: #ffffff; }
+  .title { fill: #191919; font: 600 15px system-ui, sans-serif; }
+  .sub, .tick, .axis-label { fill: #666666; font: 12px system-ui, sans-serif; }
+  .value { fill: #191919; font: 500 11px system-ui, sans-serif; }
+  .legend { fill: #191919; font: 12px system-ui, sans-serif; }
+  .grid { stroke: #e6e6e6; stroke-width: 1; }
+  .baseline { stroke: #b3b3b3; stroke-width: 1; }
+  .before { fill: #f47230; }
+  .after { fill: #257de0; }
+  @media (prefers-color-scheme: dark) {
+    .surface { fill: #191919; }
+    .title, .value, .legend { fill: #efefef; }
+    .sub, .tick, .axis-label { fill: #9c9c9c; }
+    .grid { stroke: #2e2e2e; }
+    .baseline { stroke: #555555; }
+    .before { fill: #e76624; }
+    .after { fill: #338ced; }
+  }
+</style>
+<rect class="surface" width="760" height="380" rx="6"/>
+<text class="title" x="56" y="26">Throughput by thread configuration</text>
+<text class="sub" x="56" y="44">1,066,400 packets, median of 5 runs. Higher is better.</text>
+<rect class="before" x="490" y="16" width="12" height="12" rx="2"/><text class="legend" x="508" y="26">Day 6 (per-packet)</text><rect class="after" x="630" y="16" width="12" height="12" rx="2"/><text class="legend" x="648" y="26">Day 7 (batched)</text>
+<line class="baseline" x1="56" x2="740" y1="316.0" y2="316.0"/>
+<text class="tick" x="48" y="320.0" text-anchor="end">0</text>
+<line class="grid" x1="56" x2="740" y1="274.0" y2="274.0"/>
+<text class="tick" x="48" y="278.0" text-anchor="end">0.5</text>
+<line class="grid" x1="56" x2="740" y1="232.0" y2="232.0"/>
+<text class="tick" x="48" y="236.0" text-anchor="end">1</text>
+<line class="grid" x1="56" x2="740" y1="190.0" y2="190.0"/>
+<text class="tick" x="48" y="194.0" text-anchor="end">1.5</text>
+<line class="grid" x1="56" x2="740" y1="148.0" y2="148.0"/>
+<text class="tick" x="48" y="152.0" text-anchor="end">2</text>
+<line class="grid" x1="56" x2="740" y1="106.0" y2="106.0"/>
+<text class="tick" x="48" y="110.0" text-anchor="end">2.5</text>
+<line class="grid" x1="56" x2="740" y1="64.0" y2="64.0"/>
+<text class="tick" x="48" y="68.0" text-anchor="end">3</text>
+<text class="axis-label" transform="translate(16,190.0) rotate(-90)" text-anchor="middle">Mpps</text>
+<g><title>1x1 Day 6: 1.033 Mpps</title><path class="before" d="M67.3,316.0 V233.2 Q67.3,229.2 71.3,229.2 H85.2 Q89.2,229.2 89.2,233.2 V316.0 Z"/></g>
+<text class="value" x="78.3" y="224.2" text-anchor="middle">1.03</text>
+<g><title>1x1 Day 7: 2.369 Mpps</title><path class="after" d="M91.2,316.0 V121.0 Q91.2,117.0 95.2,117.0 H109.1 Q113.1,117.0 113.1,121.0 V316.0 Z"/></g>
+<text class="value" x="102.1" y="112.0" text-anchor="middle">2.37</text>
+<text class="tick" x="90.2" y="334" text-anchor="middle">1x1</text>
+<g><title>1x2 Day 6: 0.579 Mpps</title><path class="before" d="M135.7,316.0 V271.4 Q135.7,267.4 139.7,267.4 H153.6 Q157.6,267.4 157.6,271.4 V316.0 Z"/></g>
+<g><title>1x2 Day 7: 2.555 Mpps</title><path class="after" d="M159.6,316.0 V105.4 Q159.6,101.4 163.6,101.4 H177.5 Q181.5,101.4 181.5,105.4 V316.0 Z"/></g>
+<text class="tick" x="158.6" y="334" text-anchor="middle">1x2</text>
+<g><title>2x1 Day 6: 0.648 Mpps</title><path class="before" d="M204.1,316.0 V265.6 Q204.1,261.6 208.1,261.6 H222.0 Q226.0,261.6 226.0,265.6 V316.0 Z"/></g>
+<g><title>2x1 Day 7: 2.453 Mpps</title><path class="after" d="M228.0,316.0 V113.9 Q228.0,109.9 232.0,109.9 H245.9 Q249.9,109.9 249.9,113.9 V316.0 Z"/></g>
+<text class="tick" x="227.0" y="334" text-anchor="middle">2x1</text>
+<g><title>2x2 Day 6: 0.201 Mpps</title><path class="before" d="M272.5,316.0 V303.1 Q272.5,299.1 276.5,299.1 H290.4 Q294.4,299.1 294.4,303.1 V316.0 Z"/></g>
+<g><title>2x2 Day 7: 2.534 Mpps</title><path class="after" d="M296.4,316.0 V107.1 Q296.4,103.1 300.4,103.1 H314.3 Q318.3,103.1 318.3,107.1 V316.0 Z"/></g>
+<text class="tick" x="295.4" y="334" text-anchor="middle">2x2</text>
+<g><title>1x4 Day 6: 0.199 Mpps</title><path class="before" d="M340.9,316.0 V303.3 Q340.9,299.3 344.9,299.3 H358.8 Q362.8,299.3 362.8,303.3 V316.0 Z"/></g>
+<g><title>1x4 Day 7: 2.563 Mpps</title><path class="after" d="M364.8,316.0 V104.7 Q364.8,100.7 368.8,100.7 H382.7 Q386.7,100.7 386.7,104.7 V316.0 Z"/></g>
+<text class="tick" x="363.8" y="334" text-anchor="middle">1x4</text>
+<g><title>4x1 Day 6: 0.198 Mpps</title><path class="before" d="M409.3,316.0 V303.4 Q409.3,299.4 413.3,299.4 H427.2 Q431.2,299.4 431.2,303.4 V316.0 Z"/></g>
+<g><title>4x1 Day 7: 2.443 Mpps</title><path class="after" d="M433.2,316.0 V114.8 Q433.2,110.8 437.2,110.8 H451.1 Q455.1,110.8 455.1,114.8 V316.0 Z"/></g>
+<text class="tick" x="432.2" y="334" text-anchor="middle">4x1</text>
+<g><title>2x4 Day 6: 0.103 Mpps</title><path class="before" d="M477.7,316.0 V311.3 Q477.7,307.3 481.7,307.3 H495.6 Q499.6,307.3 499.6,311.3 V316.0 Z"/></g>
+<g><title>2x4 Day 7: 2.480 Mpps</title><path class="after" d="M501.6,316.0 V111.7 Q501.6,107.7 505.6,107.7 H519.5 Q523.5,107.7 523.5,111.7 V316.0 Z"/></g>
+<text class="tick" x="500.6" y="334" text-anchor="middle">2x4</text>
+<g><title>4x2 Day 6: 0.093 Mpps</title><path class="before" d="M546.1,316.0 V312.2 Q546.1,308.2 550.1,308.2 H564.0 Q568.0,308.2 568.0,312.2 V316.0 Z"/></g>
+<g><title>4x2 Day 7: 2.344 Mpps</title><path class="after" d="M570.0,316.0 V123.1 Q570.0,119.1 574.0,119.1 H587.9 Q591.9,119.1 591.9,123.1 V316.0 Z"/></g>
+<text class="tick" x="569.0" y="334" text-anchor="middle">4x2</text>
+<g><title>4x4 Day 6: 0.090 Mpps</title><path class="before" d="M614.5,316.0 V312.4 Q614.5,308.4 618.5,308.4 H632.4 Q636.4,308.4 636.4,312.4 V316.0 Z"/></g>
+<text class="value" x="625.5" y="303.4" text-anchor="middle">0.09</text>
+<g><title>4x4 Day 7: 2.272 Mpps</title><path class="after" d="M638.4,316.0 V129.2 Q638.4,125.2 642.4,125.2 H656.3 Q660.3,125.2 660.3,129.2 V316.0 Z"/></g>
+<text class="value" x="649.3" y="120.2" text-anchor="middle">2.27</text>
+<text class="tick" x="637.4" y="334" text-anchor="middle">4x4</text>
+<g><title>8x8 Day 6: 0.087 Mpps</title><path class="before" d="M682.9,316.0 V312.7 Q682.9,308.7 686.9,308.7 H700.8 Q704.8,308.7 704.8,312.7 V316.0 Z"/></g>
+<text class="value" x="693.9" y="303.7" text-anchor="middle">0.09</text>
+<g><title>8x8 Day 7: 1.826 Mpps</title><path class="after" d="M706.8,316.0 V166.6 Q706.8,162.6 710.8,162.6 H724.7 Q728.7,162.6 728.7,166.6 V316.0 Z"/></g>
+<text class="value" x="717.7" y="157.6" text-anchor="middle">1.83</text>
+<text class="tick" x="705.8" y="334" text-anchor="middle">8x8</text>
+<text class="axis-label" x="398.0" y="364" text-anchor="middle">Load balancers x fast paths per LB</text>
+</svg>

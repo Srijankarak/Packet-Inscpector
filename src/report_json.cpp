@@ -44,7 +44,7 @@ void DPIEngine::printJson(std::ostream& os) const {
     const double secs = elapsedSeconds();
 
     os << "{\n";
-    os << "  \"config\": {\"lbs\": " << lbs.size() << ", \"fps\": " << fps.size() << "},\n";
+    os << "  \"config\": {\"lbs\": " << lbs.size() << ", \"fps_total\": " << fps.size() << "},\n";
     os << "  \"elapsed_sec\": " << std::fixed << std::setprecision(6) << secs << ",\n";
     os << "  \"packets_per_sec\": " << std::setprecision(0)
        << (secs > 0 ? static_cast<double>(r.total_packets) / secs : 0.0) << ",\n";
